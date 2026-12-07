@@ -209,6 +209,31 @@ export function responseDiagnostics(
   };
 }
 
+function responseErrorCode(response: JsonObject): string | undefined {
+  const error = response.error;
+  if (!isObject(error)) return undefined;
+  const code = error.code;
+  if (typeof code !== "string") return undefined;
+  const trimmed = code.trim();
+  return trimmed ? trimmed.slice(0, 64) : undefined;
+}
+
+/**
+ * 403 的地区/IP 拦截是登录失败里最常见、也最容易被误判成“账号坏了”的一种：
+ * 把 OAuth 的 error.code 带出来，命中地区拦截时直接提示代理环境变量。
+ */
+function tokenExchangeFailure(status: number, response: JsonObject): OAuthError {
+  const code = responseErrorCode(response);
+  let message = `交换 OAuth token 失败（HTTP ${status}）`;
+  if (code) message += `：${code}`;
+  if (code === "unsupported_country_region_territory") {
+    message +=
+      "。当前网络出口被判定为不支持的地区；若本机通过代理访问 OpenAI，" +
+      "请确认 HTTPS_PROXY/HTTP_PROXY 已传入本进程（使用 sudo 时会被清空）";
+  }
+  return new OAuthError(message);
+}
+
 export async function exchangeAuthorizationCode(
   authorizationCode: string,
   codeVerifier: string,
@@ -234,7 +259,7 @@ export async function exchangeAuthorizationCode(
     },
   );
   if (tokenStatus !== 200) {
-    throw new OAuthError(`交换 OAuth token 失败（HTTP ${tokenStatus}）`);
+    throw tokenExchangeFailure(tokenStatus, tokenResponse);
   }
 
   const accessToken = String(tokenResponse.access_token ?? "").trim();

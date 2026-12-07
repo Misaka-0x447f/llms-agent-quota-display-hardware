@@ -95,3 +95,26 @@ test("exchanges the browser callback code for tokens", async () => {
     true,
   ]]);
 });
+
+test("token exchange failure surfaces the OAuth error code", async () => {
+  const request: OAuthRequest = async () => [
+    403,
+    { error: { code: "unsupported_country_region_territory" } },
+  ];
+  await assert.rejects(
+    exchangeAuthorizationCode("auth-code", "verifier", { request }),
+    (error: unknown) =>
+      error instanceof Error &&
+      error.message.includes("HTTP 403") &&
+      error.message.includes("unsupported_country_region_territory") &&
+      error.message.includes("HTTPS_PROXY"),
+  );
+});
+
+test("token exchange failure without an error body keeps the plain message", async () => {
+  const request: OAuthRequest = async () => [403, {}];
+  await assert.rejects(
+    exchangeAuthorizationCode("auth-code", "verifier", { request }),
+    { message: "交换 OAuth token 失败（HTTP 403）" },
+  );
+});

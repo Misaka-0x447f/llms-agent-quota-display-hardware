@@ -1,4 +1,6 @@
 import { randomUUID } from "node:crypto";
+import { constants } from "node:fs";
+import { access } from "node:fs/promises";
 
 import { Presets, SingleBar } from "cli-progress";
 import { SerialPort } from "serialport";
@@ -61,9 +63,55 @@ export async function resolvePort(explicitPort?: string): Promise<string> {
   }
 }
 
+function isPortMissingError(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  const code = (error as NodeJS.ErrnoException).code;
+  return code === "ENOENT" || /no such file or directory|ENOENT/i.test(error.message);
+}
+
+function isPortPermissionError(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  const code = (error as NodeJS.ErrnoException).code;
+  return (
+    code === "EACCES" ||
+    code === "EPERM" ||
+    /permission denied|access is denied|EACCES|EPERM/i.test(error.message)
+  );
+}
+
+const PORT_PERMISSION_HINT =
+  "设备节点通常属于 root:dialout（0660），当前用户不在 dialout 组。" +
+  "解决：sudo usermod -aG dialout $USER 后重新登录，或用 udev 规则把 Espressif 设备放进 plugdev 组。" +
+  "注意 sudo 会清空 HTTPS_PROXY，代理环境下会让 OAuth 交换以 403 失败。";
+
+export function describePortOpenError(path: string, error: unknown): Error {
+  if (isPortPermissionError(error)) {
+    return new DeviceError(
+      `无法打开串口 ${path}：权限不足（EACCES/EPERM）。${PORT_PERMISSION_HINT}`,
+      { cause: error },
+    );
+  }
+  if (isPortMissingError(error)) {
+    return new DeviceError(
+      `找不到串口 ${path}：设备可能没插好，或需要用 --port 指定其他路径`,
+      { cause: error },
+    );
+  }
+  return error instanceof Error ? error : new Error(String(error));
+}
+
+/** 在打开浏览器、走完 OAuth 之前先确认串口能读写，避免白跑一趟授权。 */
+export async function assertPortAccessible(path: string): Promise<void> {
+  try {
+    await access(path, constants.R_OK | constants.W_OK);
+  } catch (error) {
+    throw describePortOpenError(path, error);
+  }
+}
+
 function openPort(port: SerialPort): Promise<void> {
   return new Promise((resolve, reject) => {
-    port.open((error) => (error ? reject(error) : resolve()));
+    port.open((error) => (error ? reject(describePortOpenError(port.path, error)) : resolve()));
   });
 }
 

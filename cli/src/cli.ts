@@ -10,7 +10,7 @@ import { claudeBrowserLogin } from "./claude-oauth.js";
 import { googleBrowserLogin } from "./google-oauth.js";
 import { browserLogin } from "./oauth.js";
 import { readHidden } from "./prompt.js";
-import { requestDevice, resolvePort } from "./serial-link.js";
+import { assertPortAccessible, requestDevice, resolvePort } from "./serial-link.js";
 
 type Command = "update" | "login" | "list" | "fetchNow" | "erase";
 
@@ -244,6 +244,8 @@ async function loginDevice(args: string[]): Promise<void> {
   const isClaude = values.provider === "claude";
   const isAntigravity = values.provider === "antigravity";
   const port = await resolvePort(values.port);
+  // 没权限时先报，别让用户走完浏览器授权才发现写不进设备。
+  await assertPortAccessible(port);
   if (isClaude) {
     const status = await requestDevice(port, { cmd: "status" }, 20_000);
     if (status.usage_provider !== "claude" && status.claude_supported !== true) {
