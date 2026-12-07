@@ -163,13 +163,14 @@ function createSendProgress(totalBytes: number): SingleBar | undefined {
   if (totalBytes <= WRITE_CHUNK_BYTES || !process.stderr.isTTY) return undefined;
   const bar = new SingleBar(
     {
-      format: "发送 [{bar}] {percentage}% | {value}/{total} B",
+      // USB 复位/设备忙的时候整包会重发：从第 2 轮起明说是重试，别让人以为卡死。
+      format: "发送 [{bar}] {percentage}% | {value}/{total} B{retry}",
       clearOnComplete: true,
       hideCursor: true,
     },
     Presets.shades_classic,
   );
-  bar.start(totalBytes, 0);
+  bar.start(totalBytes, 0, { retry: "" });
   return bar;
 }
 
@@ -224,8 +225,12 @@ export async function requestDevice(
         sending = true;
         try {
           sendCount += 1;
-          progress?.update(0);
-          await writeFramed(port, encoded, (bytesSent) => progress?.update(bytesSent));
+          const retry =
+            sendCount > 1
+              ? ` | 发送失败，正在自动重试，当前第 ${sendCount} 轮，请多等几轮`
+              : "";
+          progress?.update(0, { retry });
+          await writeFramed(port, encoded, (bytesSent) => progress?.update(bytesSent, { retry }));
         } catch (error) {
           const detail = error instanceof Error ? error.message : String(error);
           finish(new DeviceError(`无法访问串口 ${path}：${detail}`, { cause: error }));
