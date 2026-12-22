@@ -146,8 +146,8 @@ void status_words_stay_within_the_reserved_width() {
       quota::UiState::kRateLimitError,   quota::UiState::kServerError,
       quota::UiState::kHttpError,        quota::UiState::kDataError,
   };
-  // 128px 屏幕：状态词最多占 84px，剩下 44px 给「* + 过期时间」。一个放了一周
-  // 的余额是 10080m（36px），仍然放得下。
+  // 128px 屏幕：除 kAutoStartFailed（9 个汉字/108px，单独覆盖）外，状态词最多占
+  // 84px，剩下 44px 给「* + 过期时间」。一个放了一周的余额是 10080m（36px）。
   const int16_t maxStateWidth = 84;
   for (quota::UiState state : all) {
     const int16_t width = estimatedWidth(quota::uiMessage(state));
@@ -161,9 +161,10 @@ void status_words_stay_within_the_reserved_width() {
 }
 
 // 状态词本身永远完整：即使宽到 126px 也只让别的元素让位，不会被截断。
+// 当前最宽的是「自动触发倒计时失败」9 个汉字/108px（其余状态词 ≤84px）。
 void widest_status_word_still_fits_the_row() {
   const int16_t width = 128;
-  const int16_t widest = 84;  // uiMessage() 里最长的中文状态词约 72～84px
+  const int16_t widest = 108;
   const quota::StatusLineLayout layout = quota::statusLineLayout(width, widest, 48, 36, true);
   TEST_ASSERT_EQUAL_INT16(width - widest, layout.stateX);
   TEST_ASSERT_TRUE(layout.stateX > 0);
@@ -438,6 +439,69 @@ void window_row_layout_stays_on_screen() {
   }
 }
 
+// 来源本身异常时优先显示来源错误；自动开始失败只在来源正常时占第二屏。
+void source_failure_wins_over_auto_start_failure() {
+  TEST_ASSERT_TRUE(quota::showAutoStartFailure(true, quota::UiState::kReady));
+  TEST_ASSERT_FALSE(quota::showAutoStartFailure(true, quota::UiState::kWifiTimeout));
+  TEST_ASSERT_FALSE(quota::showAutoStartFailure(true, quota::UiState::kAuthError));
+  TEST_ASSERT_FALSE(quota::showAutoStartFailure(false, quota::UiState::kReady));
+}
+
+// 合并余额行：右组贴右并按用户要求再右移 1px；剩余宽度分给中间，至少留 4px。
+void merged_side_x_keeps_space_between_and_right_shift() {
+  TEST_ASSERT_EQUAL_INT16(1, quota::kMergedRightGroupShift);
+  TEST_ASSERT_EQUAL_INT16(4, quota::kMergedMinSideGap);
+  // 128 - 48 + 1 = 81，大于 55 + 4，正常 space-between。
+  TEST_ASSERT_EQUAL_INT16(81, quota::mergedSecondSideX(55, 48));
+  // 128 - 50 + 1 = 79，小于 100 + 4，放不下时至少保留最小间隔。
+  TEST_ASSERT_EQUAL_INT16(104, quota::mergedSecondSideX(100, 50));
+  // 刚好贴满：76 + 4 = 80，右对齐响应 81；仍保留 1px 右移。
+  TEST_ASSERT_EQUAL_INT16(81, quota::mergedSecondSideX(76, 48));
+  // 全字重放不下时也保持 last-font fallback 的最小间隔，不压到左组。
+  TEST_ASSERT_EQUAL_INT16(134, quota::mergedSecondSideX(130, 50));
+}
+
+// 合并余额行第一屏是占位，异常侧只在第二屏出现；两侧异常时第二屏选 ds。
+void merged_row_failure_is_second_view_only() {
+  TEST_ASSERT_FALSE(quota::showMergedFailureView(true, 1));
+  TEST_ASSERT_TRUE(quota::showMergedFailureView(true, 2));
+  TEST_ASSERT_FALSE(quota::showMergedFailureView(false, 2));
+}
+
+// 自动开始失败只占第二屏：窗口缺失/无数据时第一屏仍画占位，不两屏常驻失败。
+void auto_start_failure_is_second_view_only() {
+  TEST_ASSERT_FALSE(quota::showAutoStartFailureView(true, quota::UiState::kReady, 1));
+  TEST_ASSERT_TRUE(quota::showAutoStartFailureView(true, quota::UiState::kReady, 2));
+  TEST_ASSERT_FALSE(quota::showAutoStartFailureView(true, quota::UiState::kWifiTimeout, 1));
+  TEST_ASSERT_FALSE(quota::showAutoStartFailureView(true, quota::UiState::kWifiTimeout, 2));
+  TEST_ASSERT_FALSE(quota::showAutoStartFailureView(false, quota::UiState::kReady, 2));
+}
+
+// 自动开始失败的状态词固定为这 9 个汉字，且属于异常状态。
+void auto_start_failure_message_is_exact() {
+  TEST_ASSERT_EQUAL_STRING("自动触发倒计时失败",
+                           quota::uiMessage(quota::UiState::kAutoStartFailed));
+  TEST_ASSERT_TRUE(quota::abnormal(quota::UiState::kAutoStartFailed));
+  TEST_ASSERT_EQUAL_INT16(108, estimatedWidth(quota::uiMessage(quota::UiState::kAutoStartFailed)));
+}
+
+// 9 个汉字 = 108px。过期时间为 24px 时，标签、* 和过期时间都放不下，只能让位。
+void long_failure_message_drops_label_and_age() {
+  const quota::StatusLineLayout layout = quota::statusLineLayout(128, 9 * 12, 60, 24, true);
+  TEST_ASSERT_FALSE(layout.showLabel);
+  TEST_ASSERT_FALSE(layout.showStar);
+  TEST_ASSERT_FALSE(layout.showAge);
+  TEST_ASSERT_EQUAL_INT16(20, layout.stateX);
+}
+
+// 真实消息宽度下，短过期时间（12px）仍可能塞进状态词左侧；现有布局规则允许。
+void auto_start_failure_keeps_a_short_age_when_it_fits() {
+  const quota::StatusLineLayout layout = quota::statusLineLayout(128, 9 * 12, 60, 12, false);
+  TEST_ASSERT_FALSE(layout.showLabel);
+  TEST_ASSERT_TRUE(layout.showAge);
+  TEST_ASSERT_EQUAL_INT16(20, layout.stateX);
+}
+
 int main() {
   UNITY_BEGIN();
   RUN_TEST(idle_states_do_not_count_as_abnormal);
@@ -465,5 +529,12 @@ int main() {
   RUN_TEST(credit_mode_gives_the_badge_way_to_a_very_wide_amount);
   RUN_TEST(credit_mode_degradation_boundaries_are_explicit);
   RUN_TEST(window_row_layout_stays_on_screen);
+  RUN_TEST(source_failure_wins_over_auto_start_failure);
+  RUN_TEST(merged_side_x_keeps_space_between_and_right_shift);
+  RUN_TEST(merged_row_failure_is_second_view_only);
+  RUN_TEST(auto_start_failure_is_second_view_only);
+  RUN_TEST(auto_start_failure_message_is_exact);
+  RUN_TEST(long_failure_message_drops_label_and_age);
+  RUN_TEST(auto_start_failure_keeps_a_short_age_when_it_fits);
   return UNITY_END();
 }

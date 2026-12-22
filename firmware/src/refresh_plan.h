@@ -1,5 +1,6 @@
 #pragma once
 
+#include <stddef.h>
 #include <stdint.h>
 
 namespace quota {
@@ -12,6 +13,34 @@ constexpr uint32_t kBalanceRefreshSeconds = 50;
 // dueAt == 0 表示该来源不在队列里；用无符号差值比较，可自然处理 millis 回绕。
 inline bool refreshDue(uint32_t nowMs, uint32_t dueAtMs) {
   return dueAtMs != 0 && static_cast<int32_t>(nowMs - dueAtMs) >= 0;
+}
+
+// 两次到期时间取更早的一个；0 表示未排期。自动开始失败后用它把下一次来源抓取
+// 提前到冷却结束（但不能比正常到期更晚），让失败能在冷却后重试。
+inline uint32_t earlierDue(uint32_t firstMs, uint32_t secondMs) {
+  if (firstMs == 0) return secondMs;
+  if (secondMs == 0) return firstMs;
+  return static_cast<int32_t>(firstMs - secondMs) <= 0 ? firstMs : secondMs;
+}
+
+// 自动开始失败后来源的下一次抓取：冷却未到 -> 冷却截止；冷却已到而来源刚失败
+// -> 短间隔探测，避免常规 10m/@24h 退避把重试拖后。0 表示没有失败期限。
+inline uint32_t autoStartSourceRetryAt(uint32_t nowMs, uint32_t cooldownUntilMs,
+                                       uint32_t probeMs) {
+  if (cooldownUntilMs == 0) return 0;
+  return refreshDue(nowMs, cooldownUntilMs) ? nowMs + probeMs : cooldownUntilMs;
+}
+
+// 多个自动开始目标取各自下一次来源抓取的最早时间；过期冷却触发短探测，
+// 不会被另一个仍未来的冷却（或常规退避）吞掉。
+inline uint32_t earliestAutoStartSourceRetry(uint32_t nowMs, const uint32_t* cooldowns,
+                                             size_t count, uint32_t probeMs) {
+  uint32_t best = 0;
+  for (size_t i = 0; i < count; ++i) {
+    const uint32_t retry = autoStartSourceRetryAt(nowMs, cooldowns[i], probeMs);
+    if (retry != 0) best = earlierDue(best, retry);
+  }
+  return best;
 }
 
 // 失败退避不短于该来源的正常间隔，避免 10 分钟一抓的来源变成连续重试。

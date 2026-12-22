@@ -34,11 +34,17 @@ Antigravity 和各平台余额凭据；Antigravity 的 Google OAuth client id/se
 额度、DeepSeek 和 OpenRouter 余额；Claude 凭据存入独立的 `claude_auth` NVS 值，
 不复用旧令牌。
 每个平台最多 4 个 API key，多个余额在屏幕上用 `+` 拼接，2 个及以上时每个
-金额保留一位小数；单个 key 仍保留两位小数。
+金额保留一位小数；单个 key 仍保留两位小数。合并余额行 `deepseek+openrouter`
+只支持每个平台一个 key，一行左侧显示 `ds` 金额、右侧显示 `or` 金额，两组分别贴
+左右边缘（or 组再右偏 1px）并用剩余宽度 space-between；用 `ds`/`or` 短标签，任一
+平台有 2 个及以上 key 时设备拒绝该配置。
 
 默认固件使用 `pnpm --dir cli codex-quota-device login --provider chatgpt` 授权；
-`claude` 与 `antigravity` 也支持，只是默认不显示。Antigravity 只取 Gemini 的每周
-额度，额度用尽后改为显示充值余额（credits ÷ 100，单位美元）。
+`claude` 与 `antigravity`（别名 `gemini`、`agy`）也支持，只是默认不显示。
+Antigravity 读取 Gemini 的每周额度（`antigravity:7d`）和 Claude/GPT 的
+`3p-weekly` / `3p-5h` 额度（`antigravity:3p-7d` / `antigravity:3p-5h`）；
+7d 额度用尽后改为显示充值余额（credits ÷ 100，单位美元），3p 的 5h 行不切换。
+3p 行使用无外框的白色 C 徽标（与 Gemini 的 G 同字号），Gemini 行仍是整块反色的 G。
 
 正在抓取的行会在该行下面显示 1px 的进度条，线在行基线 +2（ink 下界见
 `scripts/font_ink_probe.c`，实测本行最低像素是基线 +1）。WiFi 重连阶段（最长
@@ -52,16 +58,29 @@ Antigravity 和各平台余额凭据；Antigravity 的 Google OAuth client id/se
 
 电脑退出后，ESP32 自己请求用量及续期。屏幕显示哪些行、顺序、窗口和刷新间隔
 由 NVS 的 `rows` 决定，默认 `chatgpt:7d,deepseek,openrouter`（最多 4 行，
-来源可选 `chatgpt` / `claude` / `antigravity` / `deepseek` / `openrouter`，
-未列出的来源不抓取也不上屏）。没有单独的底部状态行，出错时该行每 2 秒在数据
+来源可选 `chatgpt` / `claude` / `antigravity`（别名 `gemini`、`agy`）/ `deepseek` /
+`openrouter`，另有合并余额行 `deepseek+openrouter`；未列出的来源不抓取也不上屏）。没有单独的底部状态行，出错时该行每 2 秒在数据
 与「过期时间 + 状态词」之间切换，各行共用同一相位；行数少于 3 时整体居中；4 行时行距压到 14px（基线 15/29/43/57）。
 默认窗口类每 10 分钟抓一次、余额每 50 秒抓一次，每行可用 `@30s` / `@5m` 覆盖，
-同一来源占多行时取最短；各来源独立排队。5 小时窗口只在写进 `rows` 时才显示（`antigravity` 只有 7d）。
-窗口行最左侧有一个反色小方块（9×11），只放一个字母：ChatGPT `O`、Antigravity `G`、
-Claude `A`；余额行没有。
+同一来源占多行时取最短；各来源独立排队。5 小时窗口只在写进 `rows` 时才显示
+（`chatgpt:5h` / `claude:5h` / `antigravity:3p-5h`）。
+窗口行最左侧有一个反色小方块（9×12），只放一个字母：ChatGPT `O`、Antigravity G（Gemini）、
+Claude `A`；Antigravity 3p 行用无外框的白色 C；余额行（含合并行）
+没有徽标。
 ChatGPT、Claude 与 Antigravity 的凭据都按单个 NVS 值保存，续期前先写「进行中」状态。
 首次授权与设备续期都成功后，才算验证了独立运行能力。`login` 成功仅确认串口
 写入，不确认上游接口可用。
+
+设备可选地通过 `--cli-server http://<Windows 局域网 IP>:8787` 配置一个 Windows
+CLI 服务器：只对 `rows` 中已配置的 7d 窗口（`chatgpt:7d`、`antigravity:7d`、
+`antigravity:3p-7d`）判断是否未开始，向服务器发 `/warmup`，由服务器调用 Codex
+CLI / agy CLI 做初始化。失败时只在触发那一行的第二屏显示「自动触发倒计时失败」；
+如果该行来源本身随后出错，第二屏优先显示来源错误，自动开始失败保留在
+`status.auto_start`；5h、Claude 和上游明确 disabled 的窗口不触发。设备对每个目标同步等待服务器返回
+（最多约 210 秒；多目标依次累加），期间其他抓取会推迟；等待期间（以及 WiFi
+重连的最长 15 秒等待期间）仍继续处理串口命令，CLI 的 `login`/`update`/`list`
+不会被这段等待挡住。协议、服务器实现和
+Windows 验收见根目录 README 与 [`cli-server/README.md`](../cli-server/README.md)。
 
 ## 时间同步
 
@@ -80,9 +99,10 @@ HTTPS 使用 `data/cert/x509_crt_bundle.bin` 中嵌入的根证书集合校验�
 
 ## 窗口行的电脑端渲染
 
-`scripts/render_rows_host.cpp` 用固件里同一份 `src/window_render.h` 把 128×64 画面
-画进内存缓冲区（U8g2 的 C API，输出端是空实现），用来在没有实物设备时核对
-徽标、`Δ` 和充值余额的排版：
+`scripts/render_rows_host.cpp` 用固件里同一份 `src/window_render.h` 和
+`src/balance_render.h` 把 128×64 画面画进内存缓冲区（U8g2 的 C API，输出端是空
+实现），用来在没有实物设备时核对徽标、`Δ`、充值余额、3p 无外框 C 徽标和合并余额
+行的排版：
 
 ```bash
 U8G2=.pio/libdeps/esp32c3_supermini/U8g2/src/clib
@@ -97,7 +117,8 @@ gcc -std=c++11 -O1 -I "$U8G2" -I "$CJ" -I src -o /tmp/render_rows scripts/render
 mkdir -p /tmp/rows
 /tmp/render_rows /tmp/rows   # 输出 .pbm（P4）；目录不可写时报错并返回 1
 # 四行场景的基线取自固件的 rowLayout(4)；低余额场景会断言 overageMode 的现行规则，
-# 如果 73% 剩余被切成金额形态，脚本会以非零退出并报错。
+# 如果 73% 剩余被切成金额形态，脚本会以非零退出并报错。12～15 是 3p 无外框 C 徽标/
+# 未开始/disabled，16 是四行混排，17～20 是合并余额行正常/陈旧/缺失/长金额。
 ```
 
 ## 中文字形

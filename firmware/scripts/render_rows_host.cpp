@@ -14,6 +14,7 @@
 #include <string.h>
 
 #include "antigravity_protocol.h"
+#include "balance_render.h"
 #include "row_config.h"
 #include "window_render.h"
 
@@ -110,6 +111,18 @@ void setup(u8g2_t* u8g2) {
   u8g2_SetupBuffer(u8g2, g_frame, kHeight / 8, u8g2_ll_hvline_vertical_top_lsb,
                    &u8g2_cb_r0);
   u8g2_ClearBuffer(u8g2);
+}
+
+balance_render::Input merged(const char* first, bool firstStale, const char* second,
+                             bool secondStale) {
+  balance_render::Input input;
+  input.sides[0].label = "ds";
+  input.sides[0].amount = first;
+  input.sides[0].stale = firstStale;
+  input.sides[1].label = "or";
+  input.sides[1].amount = second;
+  input.sides[1].stale = secondStale;
+  return input;
 }
 
 }  // namespace
@@ -257,6 +270,84 @@ int main(int argc, char** argv) {
   balanceRow(&u8g2, 36, "deepseek", "12.34");
   balanceRow(&u8g2, 52, "openrouter", "56.78");
   ok = framePath(path, sizeof(path), outDir, "11-low-balance-normal.pbm") &&
+       dump(path, &u8g2) && ok;
+
+  // 12/13. Antigravity 3p（Claude/GPT）额度的无外框白色 C 徽标。
+  window_render::Input threePartyWeekly = antigravity;
+  threePartyWeekly.badge = "C";
+  threePartyWeekly.badgePlain = true;
+  threePartyWeekly.usedPercent = 59;
+  threePartyWeekly.resetAt = now + 6 * 86400 + 2 * 3600;
+  clear(&u8g2);
+  windowRow(&u8g2, 20, threePartyWeekly);
+  balanceRow(&u8g2, 36, "deepseek", "12.34");
+  balanceRow(&u8g2, 52, "openrouter", "56.78");
+  ok = framePath(path, sizeof(path), outDir, "12-three-party-weekly.pbm") &&
+       dump(path, &u8g2) && ok;
+
+  window_render::Input threePartyFive = threePartyWeekly;
+  threePartyFive.durationSeconds = 18000;
+  threePartyFive.usedPercent = 32;
+  threePartyFive.resetAt = now + 2 * 3600 + 47 * 60;
+  clear(&u8g2);
+  windowRow(&u8g2, 20, threePartyFive);
+  balanceRow(&u8g2, 36, "deepseek", "12.34");
+  balanceRow(&u8g2, 52, "openrouter", "56.78");
+  ok = framePath(path, sizeof(path), outDir, "13-three-party-five-hour.pbm") &&
+       dump(path, &u8g2) && ok;
+
+  // 14. 3p 5h 未开始（上游 resetTime 1970）：resetAt=0，按未知倒计时显示。
+  window_render::Input unstarted = threePartyFive;
+  unstarted.resetAt = 0;
+  unstarted.usedPercent = 0;
+  clear(&u8g2);
+  windowRow(&u8g2, 20, unstarted);
+  balanceRow(&u8g2, 36, "deepseek", "12.34");
+  balanceRow(&u8g2, 52, "openrouter", "56.78");
+  ok = framePath(path, sizeof(path), outDir, "14-three-party-unstarted.pbm") &&
+       dump(path, &u8g2) && ok;
+
+  // 15. 3p 5h 被 disabled / 缺失：占位，不编造 100%。
+  window_render::Input disabled = threePartyFive;
+  disabled.present = false;
+  clear(&u8g2);
+  windowRow(&u8g2, 20, disabled);
+  balanceRow(&u8g2, 36, "deepseek", "12.34");
+  balanceRow(&u8g2, 52, "openrouter", "56.78");
+  ok = framePath(path, sizeof(path), outDir, "15-three-party-disabled.pbm") &&
+       dump(path, &u8g2) && ok;
+
+  // 16. 四行混排：Gemini + 3p + ChatGPT + 合并余额。
+  if (quota::rowLayout(4, four)) {
+    clear(&u8g2);
+    windowRow(&u8g2, four[0].textY, antigravity);
+    windowRow(&u8g2, four[1].textY, threePartyWeekly);
+    windowRow(&u8g2, four[2].textY, chatgpt);
+    balance_render::drawMergedRow(&u8g2, four[3].textY,
+                                  merged("123.45", false, "45.67", false));
+  }
+  ok = framePath(path, sizeof(path), outDir, "16-four-rows-3p-merged.pbm") &&
+       dump(path, &u8g2) && ok;
+
+  // 17-20. 合并余额行：正常 / 陈旧 / 缺失 / 长金额缩小。
+  clear(&u8g2);
+  balance_render::drawMergedRow(&u8g2, 36, merged("123.45", false, "45.67", false));
+  ok = framePath(path, sizeof(path), outDir, "17-merged-normal.pbm") &&
+       dump(path, &u8g2) && ok;
+
+  clear(&u8g2);
+  balance_render::drawMergedRow(&u8g2, 36, merged("123.45", true, "45.67", false));
+  ok = framePath(path, sizeof(path), outDir, "18-merged-stale.pbm") &&
+       dump(path, &u8g2) && ok;
+
+  clear(&u8g2);
+  balance_render::drawMergedRow(&u8g2, 36, merged("--", false, "45.67", false));
+  ok = framePath(path, sizeof(path), outDir, "19-merged-missing.pbm") &&
+       dump(path, &u8g2) && ok;
+
+  clear(&u8g2);
+  balance_render::drawMergedRow(&u8g2, 36, merged("1234.56", false, "7890.12", false));
+  ok = framePath(path, sizeof(path), outDir, "20-merged-long.pbm") &&
        dump(path, &u8g2) && ok;
 
   if (!ok) {

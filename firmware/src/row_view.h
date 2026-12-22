@@ -30,6 +30,8 @@ enum class UiState : uint8_t {
   kServerError,
   kHttpError,
   kDataError,
+  // 设备向 CLI 服务器请求初始化 7d 窗口失败（或服务器不支持/不可达）。
+  kAutoStartFailed,
 };
 
 inline const char* uiMessage(UiState state) {
@@ -53,6 +55,7 @@ inline const char* uiMessage(UiState state) {
     case UiState::kServerError: return "服务器错误";
     case UiState::kHttpError: return "HTTP错误";
     case UiState::kDataError: return "数据异常";
+    case UiState::kAutoStartFailed: return "自动触发倒计时失败";
     case UiState::kReady: return "";
   }
   return "";
@@ -82,9 +85,27 @@ inline bool abnormal(UiState state) {
     case UiState::kServerError:
     case UiState::kHttpError:
     case UiState::kDataError:
+    case UiState::kAutoStartFailed:
       return true;
   }
   return false;
+}
+
+// 自动开始失败只在这一行的来源本身正常时占第二屏；来源错误（登录失效、网络、
+// 数据异常等）优先，自动开始失败仍保留在 status.auto_start 里。
+inline bool showAutoStartFailure(bool autoStartFailed, UiState sourceState) {
+  return autoStartFailed && !abnormal(sourceState);
+}
+
+// 自动开始失败固定只在第二屏出现；即使窗口缺失、第一屏是可绘制的占位，也不能
+// 像无数据来源错误那样两屏都显示。来源错误仍由调用方在它之前决定。
+inline bool showAutoStartFailureView(bool autoStartFailed, UiState sourceState, uint8_t phase) {
+  return phase == 2 && showAutoStartFailure(autoStartFailed, sourceState);
+}
+
+// 合并余额行第一屏有可绘制的占位（ds -- or --）；异常侧也只在第二屏出现。
+inline bool showMergedFailureView(bool hasFailure, uint8_t phase) {
+  return hasFailure && phase == 2;
 }
 
 inline uint8_t viewPhase(uint32_t nowMs) {
@@ -178,6 +199,19 @@ inline WindowRowLayout windowRowLayout(bool hasBadge, int16_t resetWidth, int16_
   layout.showDelta = deltaWidth > 0 &&
                      layout.deltaTextX + deltaWidth <= layout.percentX - 1;
   return layout;
+}
+
+// 合并余额行的横向排版：左组贴左边缘，右组贴右边缘并按用户 2026-12-22 的要求
+// 整体再右移 1px（屏幕宽 128 列，最右一列会被裁掉）；剩余宽度都留给两侧之间，
+// 即 space-between。两侧至少保留 kMergedMinSideGap，全部字体放不下时不重叠。
+constexpr int16_t kMergedMinSideGap = 4;
+constexpr int16_t kMergedRightGroupShift = 1;
+
+inline int16_t mergedSecondSideX(int16_t firstWidth, int16_t secondWidth) {
+  const int16_t rightAligned =
+      static_cast<int16_t>(kRowWidth - secondWidth + kMergedRightGroupShift);
+  const int16_t minimum = static_cast<int16_t>(firstWidth + kMergedMinSideGap);
+  return rightAligned < minimum ? minimum : rightAligned;
 }
 
 // 视图 2 的横向排版：状态词贴右，其余元素贴左，彼此不重叠也不越过整行宽度。

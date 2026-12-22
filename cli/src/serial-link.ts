@@ -9,7 +9,11 @@ import { DeviceError } from "./errors.js";
 import type { JsonObject } from "./oauth.js";
 
 const BAUD_RATE = 115_200;
-const RETRY_INTERVAL_MS = 1_000;
+const RETRY_BASE_DELAY_MS = 1_000;
+const RETRY_MAX_DELAY_MS = 5_000;
+// 每个串口请求的等待上限。设备普通 HTTP 抓取期间串口命令可能被推迟；CLI 给足
+// 300 秒，避免把仍在等待设备响应误报为发送失败。
+export const DEVICE_COMMAND_TIMEOUT_MS = 300_000;
 // ESP32-C3 USB CDC 的 Arduino 接收缓冲很小。大行一次写入会在 loop() 消费前溢出，
 // 造成 JSON 被截断；分段并留出消费时间。
 const WRITE_CHUNK_BYTES = 64;
@@ -135,35 +139,70 @@ function flushInput(port: SerialPort): Promise<void> {
   });
 }
 
-function write(port: SerialPort, data: Buffer): Promise<void> {
+function write(port: SerialPort, data: Buffer, isCancelled: () => boolean): Promise<void> {
   return new Promise((resolve, reject) => {
     port.write(data, (writeError) => {
       if (writeError) return reject(writeError);
+      // 请求可能已经完成并关闭了端口；不要再对一个已关闭的端口等待 drain。
+      if (isCancelled()) return resolve();
       port.drain((drainError) => (drainError ? reject(drainError) : resolve()));
     });
   });
 }
 
-async function writeFramed(
+export async function writeFramed(
   port: SerialPort,
   data: Buffer,
   onProgress?: (bytesSent: number) => void,
+  isCancelled: () => boolean = () => false,
 ): Promise<void> {
   let bytesSent = 0;
   for (let offset = 0; offset < data.length; offset += WRITE_CHUNK_BYTES) {
+    // 响应可能在分块之间到达；settled 后不要再写剩余块，也不要在关闭后更新进度。
+    if (isCancelled()) return;
     const chunk = data.subarray(offset, offset + WRITE_CHUNK_BYTES);
-    await write(port, chunk);
+    await write(port, chunk, isCancelled);
+    if (isCancelled()) return;
     bytesSent += chunk.length;
     onProgress?.(bytesSent);
     if (offset + WRITE_CHUNK_BYTES < data.length) await delay(WRITE_CHUNK_DELAY_MS);
   }
 }
 
+/**
+ * 等待设备响应期间的进度提示。从第 2 次发送起只说明还在等设备回复，不声称写入失败：
+ * 设备可能正在刷新网络数据，串口命令被推迟了。
+ */
+export function sendAttemptNote(sendCount: number): string {
+  if (sendCount <= 1) return "";
+  return `设备尚未响应，第 ${sendCount} 次发送（可能在刷新网络数据）`;
+}
+
+/** 第 1 次发送后等 1 秒，之后 2、4 秒，再按 5 秒上限重发，避免积压大量串口副本。 */
+export function sendRetryDelayMs(sendCount: number): number {
+  const exponent = Math.max(0, sendCount - 1);
+  return Math.min(RETRY_MAX_DELAY_MS, RETRY_BASE_DELAY_MS * 2 ** exponent);
+}
+
+export function requestTimeoutMessage(
+  command: unknown,
+  requestId: string,
+  payloadBytes: number,
+  sendCount: number,
+): string {
+  return (
+    "等待设备响应超时；请确认设备已正常启动而不是停在 Boot 模式" +
+    "，或设备正在进行网络刷新（串口命令会被推迟）" +
+    `（命令：${String(command ?? "未知")}；请求 ID：${requestId}；` +
+    `有效载荷：${payloadBytes} B；已发送：${sendCount} 次）`
+  );
+}
+
 function createSendProgress(totalBytes: number): SingleBar | undefined {
   if (totalBytes <= WRITE_CHUNK_BYTES || !process.stderr.isTTY) return undefined;
   const bar = new SingleBar(
     {
-      // USB 复位/设备忙的时候整包会重发：从第 2 轮起明说是重试，别让人以为卡死。
+      // USB 复位/设备忙的时候整包会重发：从第 2 次起说明设备尚未响应，别让人以为卡死。
       format: "发送 [{bar}] {percentage}% | {value}/{total} B{retry}",
       clearOnComplete: true,
       hideCursor: true,
@@ -182,14 +221,24 @@ function closePort(port: SerialPort): Promise<void> {
 export async function requestDevice(
   path: string,
   payload: JsonObject,
-  timeoutMs = 12_000,
+  timeoutMs = DEVICE_COMMAND_TIMEOUT_MS,
 ): Promise<JsonObject> {
+  const port = new SerialPort({ path, baudRate: BAUD_RATE, autoOpen: false });
+  return requestDeviceOnPort(port, payload, timeoutMs);
+}
+
+/** 供测试注入端口；生产路径只通过 requestDevice() 构造真实 SerialPort。 */
+export async function requestDeviceOnPort(
+  port: SerialPort,
+  payload: JsonObject,
+  timeoutMs = DEVICE_COMMAND_TIMEOUT_MS,
+): Promise<JsonObject> {
+  const path = port.path;
   const requestId = randomUUID().replaceAll("-", "").slice(0, 12);
   const encoded = Buffer.from(
     `${JSON.stringify({ request_id: requestId, ...payload })}\n`,
     "utf8",
   );
-  const port = new SerialPort({ path, baudRate: BAUD_RATE, autoOpen: false });
 
   try {
     await openPort(port);
@@ -211,13 +260,24 @@ export async function requestDevice(
       const finish = (error?: Error, response?: JsonObject) => {
         if (settled) return;
         settled = true;
-        if (retryTimer) clearInterval(retryTimer);
+        if (retryTimer) clearTimeout(retryTimer);
         if (timeoutTimer) clearTimeout(timeoutTimer);
         progress?.stop();
         port.off("data", onData);
-        port.off("error", onError);
+        port.off("close", onClose);
+        // 保留 onError：关闭串口可能取消已经交给驱动的写入，迟到的 error 事件
+        // 如果没有监听器，EventEmitter 会抛未捕获异常。
         if (error) reject(error);
         else resolve(response ?? {});
+      };
+
+      const scheduleNextSend = () => {
+        if (settled) return;
+        if (retryTimer) clearTimeout(retryTimer);
+        retryTimer = setTimeout(() => {
+          retryTimer = undefined;
+          void send();
+        }, sendRetryDelayMs(sendCount));
       };
 
       const send = async () => {
@@ -225,17 +285,21 @@ export async function requestDevice(
         sending = true;
         try {
           sendCount += 1;
-          const retry =
-            sendCount > 1
-              ? ` | 发送失败，正在自动重试，当前第 ${sendCount} 轮，请多等几轮`
-              : "";
+          const note = sendAttemptNote(sendCount);
+          const retry = note ? ` | ${note}` : "";
           progress?.update(0, { retry });
-          await writeFramed(port, encoded, (bytesSent) => progress?.update(bytesSent, { retry }));
+          await writeFramed(
+            port,
+            encoded,
+            (bytesSent) => progress?.update(bytesSent, { retry }),
+            () => settled,
+          );
         } catch (error) {
           const detail = error instanceof Error ? error.message : String(error);
           finish(new DeviceError(`无法访问串口 ${path}：${detail}`, { cause: error }));
         } finally {
           sending = false;
+          scheduleNextSend();
         }
       };
 
@@ -276,19 +340,27 @@ export async function requestDevice(
         }
       };
 
-      const onError = (error: Error) =>
+      const onError = (error: Error) => {
+        if (settled) return;
         finish(new DeviceError(`无法访问串口 ${path}：${error.message}`, { cause: error }));
+      };
+      const onClose = (error?: Error | null) => {
+        if (settled) return;
+        finish(
+          error
+            ? new DeviceError(`串口 ${path} 已断开，请重新连接设备后再试`, { cause: error })
+            : new DeviceError(`串口 ${path} 已断开，请重新连接设备后再试`),
+        );
+      };
       port.on("data", onData);
       port.on("error", onError);
+      port.once("close", onClose);
 
-      retryTimer = setInterval(() => void send(), RETRY_INTERVAL_MS);
       timeoutTimer = setTimeout(
         () =>
           finish(
             new DeviceError(
-              "等待设备响应超时；请确认设备已正常启动而不是停在 Boot 模式" +
-                `（命令：${String(payload.cmd ?? "未知")}；请求 ID：${requestId}；` +
-                `有效载荷：${encoded.length} B；已发送：${sendCount} 次）`,
+              requestTimeoutMessage(payload.cmd, requestId, encoded.length, sendCount),
             ),
           ),
         timeoutMs,

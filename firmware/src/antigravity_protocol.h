@@ -19,6 +19,7 @@ namespace antigravity {
 using claude::RateWindow;
 
 constexpr uint32_t kSevenDaySeconds = 7 * 86400;
+constexpr uint32_t kFiveHourSeconds = 5 * 3600;
 // 用户 2026-11-25 确认：100 credits = 1 美元，显示时直接 ÷100。
 constexpr double kCreditsPerUsd = 100.0;
 
@@ -72,72 +73,160 @@ inline bool text(const cJSON* value, char* out, size_t size, const char* fallbac
   return true;
 }
 
+// 单个配额桶的解析结果。上游对一个未开始/不可用的桶有两种信号：
+// - resetTime 是 1970-01-01T00:00:00Z：窗口尚未开始，按「没有重置时间」处理；
+// - disabled=true：该桶当前不计费（例如 3p weekly 用尽后 3p-5h 被禁用），
+//   这一行应该显示占位而不是编造 100%。
+enum class BucketStatus : uint8_t {
+  kMissing,   // 响应里没有这个 bucketId
+  kValid,     // 解析成功，可以用
+  kDisabled,  // 上游明确 disabled，不能用
+  kInvalid,   // bucket 存在但形状/数值非法
+};
+
+struct QuotaSnapshot {
+  RateWindow geminiSeven;
+  RateWindow threePartySeven;
+  RateWindow threePartyFive;
+  BucketStatus geminiSevenStatus = BucketStatus::kMissing;
+  BucketStatus threePartySevenStatus = BucketStatus::kMissing;
+  BucketStatus threePartyFiveStatus = BucketStatus::kMissing;
+  // 响应里出现过至少一个 bucket（包括 gemini-5h/分模型桶等不跟踪的 id）。
+  // 用于区分「结构失败」和「已解析但配置窗口缺失」，后者可由 CLI 服务器触发。
+  bool sawAnyBucket = false;
+  // 被忽略的桶（gemini-5h/分模型 weekly 等）至少有一个内容解析为 valid/disabled。
+  // 只记录“存在 bucketId”不足以支持缺失回退，空壳/损坏的 ignored 桶不算可用。
+  bool anyUsableIgnoredBucket = false;
+};
+
+// 1970-01-01T00:00:00Z（允许小数秒和 offset）在 agy 里表示窗口还没有开始。
+inline bool zeroTimestamp(const char* text) {
+  const char* prefix = "1970-01-01T00:00:00";
+  if (text == nullptr || std::strncmp(text, prefix, 19) != 0) return false;
+  const char* p = text + 19;
+  if (*p == '.') {
+    ++p;
+    if (*p < '0' || *p > '9') return false;
+    while (*p >= '0' && *p <= '9') {
+      if (*p != '0') return false;
+      ++p;
+    }
+  }
+  return std::strcmp(p, "Z") == 0 || std::strcmp(p, "+00:00") == 0 ||
+         std::strcmp(p, "-00:00") == 0;
+}
+
+// resetTime 缺失/null 或为 1970 都视为「未知」，返回 resetAt=0；其它非法格式失败。
+inline bool parseResetTime(const cJSON* reset, uint32_t& out) {
+  if (reset == nullptr || cJSON_IsNull(reset)) {
+    out = 0;
+    return true;
+  }
+  if (!cJSON_IsString(reset) || reset->valuestring == nullptr) return false;
+  if (zeroTimestamp(reset->valuestring)) {
+    out = 0;
+    return true;
+  }
+  return claude::parseTimestamp(reset->valuestring, out);
+}
+
 // 单个配额桶 → 窗口。remainingFraction 是**剩余**比例；只有 resetTime 没有
 // fraction 的桶表示「已耗尽」，按 100% 已用处理，而不是当成未知丢弃。
-inline bool bucketWindow(const cJSON* bucket, RateWindow& out) {
-  if (!cJSON_IsObject(bucket)) return false;
+inline BucketStatus parseBucket(const cJSON* bucket, uint32_t durationSeconds, RateWindow& out) {
+  if (!cJSON_IsObject(bucket)) return BucketStatus::kInvalid;
+  const cJSON* disabled = field(bucket, "disabled", nullptr);
+  if (disabled != nullptr && !cJSON_IsNull(disabled)) {
+    if (!cJSON_IsBool(disabled)) return BucketStatus::kInvalid;
+    if (cJSON_IsTrue(disabled)) {
+      out = RateWindow{};
+      out.disabled = true;
+      out.durationSeconds = durationSeconds;
+      return BucketStatus::kDisabled;
+    }
+  }
   const cJSON* reset = field(bucket, "resetTime", "reset_time");
   const cJSON* fraction = field(bucket, "remainingFraction", "remaining_fraction");
   RateWindow candidate;
-  candidate.present = true;
-  candidate.durationSeconds = kSevenDaySeconds;
+  candidate.durationSeconds = durationSeconds;
+  uint32_t resetAt = 0;
+  if (!parseResetTime(reset, resetAt)) return BucketStatus::kInvalid;
   bool sawFraction = false;
   if (fraction != nullptr && !cJSON_IsNull(fraction)) {
     double value = 0;
-    if (!number(fraction, value) || value < 0 || value > 1) return false;
+    if (!number(fraction, value) || value < 0 || value > 1) return BucketStatus::kInvalid;
     candidate.usedPercent = static_cast<float>((1.0 - value) * 100.0);
     sawFraction = true;
   }
-  if (reset != nullptr && !cJSON_IsNull(reset)) {
-    if (!cJSON_IsString(reset) || !claude::parseTimestamp(reset->valuestring, candidate.resetAt)) {
-      return false;
-    }
-  }
   if (!sawFraction) {
     // 没有剩余比例时，只有带重置时间的桶才有意义（= 已耗尽）。
-    if (!candidate.resetAt) return false;
+    // 1970/缺失的 reset 不能当成「已耗尽」，也不能编造窗口。
+    if (resetAt == 0) return BucketStatus::kInvalid;
     candidate.usedPercent = 100.0f;
   } else if (candidate.usedPercent < 0) {
     candidate.usedPercent = 0;
   } else if (candidate.usedPercent > 100) {
     candidate.usedPercent = 100;
   }
+  candidate.present = true;
+  candidate.resetAt = resetAt;
   out = candidate;
-  return true;
+  return BucketStatus::kValid;
 }
 
-// 取 Gemini 模型组的每周桶。
-//
-// 只认精确的 `gemini-weekly`：上游还有分模型/分档位的桶（例如 `gemini-4-argon-weekly`），
-// 没有任何证据表明它们等于「Gemini 模型组」的共享每周额度，拿它们顶替会让屏幕显示
-// 一份用户并没有在看的额度。找不到就返回 false，这一行显示占位符。
-inline bool parseQuotaSummary(const char* json, RateWindow& seven) {
+// 解析整个配额摘要：Gemini weekly、3p weekly、3p 5h 三个窗口独立记录。
+// JSON/结构损坏、一个已知桶都没有或已知桶全非法时返回 false；某个桶
+// 缺失/disabled 由调用方按已配置的窗口决定是否算失败。
+inline bool parseQuotaSummary(const char* json, QuotaSnapshot& out) {
   cJSON* root = cJSON_ParseWithOpts(json, nullptr, true);
   if (root == nullptr) return false;
   const cJSON* body = unwrap(root);
   const cJSON* groups = field(body, "groups", nullptr);
-  bool found = false;
-  RateWindow window;
-  if (cJSON_IsArray(groups)) {
-    const cJSON* group = nullptr;
-    cJSON_ArrayForEach(group, groups) {
-      const cJSON* buckets = field(group, "buckets", nullptr);
-      if (!cJSON_IsArray(buckets)) continue;
-      const cJSON* bucket = nullptr;
-      cJSON_ArrayForEach(bucket, buckets) {
-        const cJSON* id = field(bucket, "bucketId", "bucket_id");
-        if (!cJSON_IsString(id) || std::strcmp(id->valuestring, "gemini-weekly") != 0) continue;
-        if (bucketWindow(bucket, window)) {
-          found = true;
-          break;
+  if (!cJSON_IsObject(body) || !cJSON_IsArray(groups)) {
+    cJSON_Delete(root);
+    return false;
+  }
+  QuotaSnapshot snapshot;
+  const cJSON* group = nullptr;
+  cJSON_ArrayForEach(group, groups) {
+    const cJSON* buckets = field(group, "buckets", nullptr);
+    if (!cJSON_IsArray(buckets)) continue;
+    const cJSON* bucket = nullptr;
+    cJSON_ArrayForEach(bucket, buckets) {
+      const cJSON* id = field(bucket, "bucketId", "bucket_id");
+      if (!cJSON_IsString(id) || id->valuestring == nullptr) continue;
+      if (id->valuestring[0] == '\0') continue;
+      snapshot.sawAnyBucket = true;
+      if (std::strcmp(id->valuestring, "gemini-weekly") == 0) {
+        if (snapshot.geminiSevenStatus == BucketStatus::kMissing) {
+          snapshot.geminiSevenStatus =
+              parseBucket(bucket, kSevenDaySeconds, snapshot.geminiSeven);
+        }
+      } else if (std::strcmp(id->valuestring, "3p-weekly") == 0) {
+        if (snapshot.threePartySevenStatus == BucketStatus::kMissing) {
+          snapshot.threePartySevenStatus =
+              parseBucket(bucket, kSevenDaySeconds, snapshot.threePartySeven);
+        }
+      } else if (std::strcmp(id->valuestring, "3p-5h") == 0) {
+        if (snapshot.threePartyFiveStatus == BucketStatus::kMissing) {
+          snapshot.threePartyFiveStatus =
+              parseBucket(bucket, kFiveHourSeconds, snapshot.threePartyFive);
+        }
+      } else {
+        RateWindow ignored;
+        const BucketStatus status = parseBucket(bucket, kSevenDaySeconds, ignored);
+        if (status == BucketStatus::kValid || status == BucketStatus::kDisabled) {
+          snapshot.anyUsableIgnoredBucket = true;
         }
       }
-      if (found) break;
     }
   }
   cJSON_Delete(root);
-  if (found) seven = window;
-  return found;
+  // JSON 合法且至少出现一个 bucket：保留每个已知桶的 kInvalid/kMissing 证据，
+  // 由调用方按已配置窗口和源级策略决定接受/失败；没有任何 bucket 才是结构失败。
+  // 这样一台主机报已配置桶损坏时，不会被另一台主机“缺失”的快照掩盖。
+  if (!snapshot.sawAnyBucket) return false;
+  out = snapshot;
+  return true;
 }
 
 // 把响应里实际出现的 bucketId 摘出来（最多 4 个），用于排查「响应里没有
@@ -320,4 +409,54 @@ inline bool overageMode(const RateWindow& seven, const Credits& credits) {
   // >= 99.5，避免「显示 1% 却已经显示余额」这种自相矛盾的帧。
   return seven.usedPercent > 99.5f;
 }
+
+// 自动开始只对已配置、被监视的 7d 窗口；判断这些窗口是否明确缺失。5h 不参与。
+inline bool missingMonitoredSevenDay(const QuotaSnapshot& snapshot, bool monitorGeminiSeven,
+                                     bool monitorThreePartySeven) {
+  return (monitorGeminiSeven && snapshot.geminiSevenStatus == BucketStatus::kMissing) ||
+         (monitorThreePartySeven && snapshot.threePartySevenStatus == BucketStatus::kMissing);
+}
+
+// 自动开始缺失回退：只在没有配置 3p-5h 时，才允许「7d 缺失但其他未配置桶可用」
+// 的特殊接受。若还配置了 5h，缺失的 5h 也需要按源级数据异常处理，不能用 7d 的回退
+// 把它的旧数据覆盖成空占位。
+inline bool missingSevenDayFallback(const QuotaSnapshot& snapshot, bool monitorGeminiSeven,
+                                    bool monitorThreePartySeven, bool monitorThreePartyFive) {
+  return !monitorThreePartyFive &&
+         missingMonitoredSevenDay(snapshot, monitorGeminiSeven, monitorThreePartySeven);
+}
+
+// 源级接受策略：任何已配置窗口损坏都让整源失败（保留旧值）；否则有可用窗口就
+// 接受。只有一个已配置且被监视的 7d 窗口缺失、其他未配置桶可用时，只有配置了
+// CLI 服务器才接受（用于触发自动开始；未配置桶的数据只证明响应可解析，不显示）。
+// 源级失败：另一台主机已经报告某个已配置 7d 桶 kInvalid 时，不能用缺失回退把
+// 它降格成“缺失”，也不能拿另一个通道的 7d 回退覆盖。
+inline uint32_t missingConfiguredMask(const QuotaSnapshot& snapshot, bool monitorGeminiSeven,
+                                      bool monitorThreePartySeven, bool monitorThreePartyFive) {
+  uint32_t mask = 0;
+  if (monitorGeminiSeven && snapshot.geminiSevenStatus == BucketStatus::kMissing) mask |= 1u << 0;
+  if (monitorThreePartySeven && snapshot.threePartySevenStatus == BucketStatus::kMissing) {
+    mask |= 1u << 1;
+  }
+  if (monitorThreePartyFive && snapshot.threePartyFiveStatus == BucketStatus::kMissing) {
+    mask |= 1u << 2;
+  }
+  return mask;
+}
+
+inline bool missingFallbackBlockedByInvalid(uint32_t invalidConfiguredMask,
+                                            const QuotaSnapshot& snapshot, bool monitorGeminiSeven,
+                                            bool monitorThreePartySeven,
+                                            bool monitorThreePartyFive) {
+  return (invalidConfiguredMask &
+          missingConfiguredMask(snapshot, monitorGeminiSeven, monitorThreePartySeven,
+                                monitorThreePartyFive)) != 0;
+}
+
+inline bool acceptAntigravitySnapshot(bool usable, bool anyInvalid, bool cliServerConfigured,
+                                      bool missingMonitored7d, bool usableUnconfigured) {
+  return !anyInvalid &&
+         (usable || (cliServerConfigured && missingMonitored7d && usableUnconfigured));
+}
+
 }  // namespace antigravity

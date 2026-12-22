@@ -14,6 +14,12 @@ device-config.json
 # Local screenshot scratch area.
 .shots/
 
+# Local Go toolchain/module cache for cli-server builds.
+.tools/
+
+# Windows CLI server build output (see cli-server/README.md).
+cli-server/dist/
+
 # Local Antigravity Google OAuth client (injected at build/login time, never committed).
 cli/antigravity-client.json
 firmware/src/antigravity_client.h

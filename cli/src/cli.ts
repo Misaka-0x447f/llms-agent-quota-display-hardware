@@ -32,15 +32,24 @@ update 选项（至少指定一个；未指定的参数保持设备原值不变�
   --rows "chatgpt:7d,deepseek,openrouter"
                         配置屏幕显示哪些行、顺序、窗口和刷新间隔（最多 4 行）：
                         来源可以是 chatgpt / claude / antigravity / deepseek /
-                        openrouter；chatgpt、claude 可加 :7d 或 :5h，
-                        antigravity 只支持 :7d，余额来源不写窗口。
+                        openrouter；gemini、agy 是 antigravity 的别名。
+                        chatgpt、claude 可加 :7d 或 :5h；antigravity 可加
+                        :7d（Gemini，省略窗口时默认）或 :3p-7d / :3p-5h
+                        （Claude/GPT，两个额度池可同时上屏）；余额来源不写窗口。
+                        合并余额行写 deepseek+openrouter（固定组合与顺序、不能带
+                        窗口），要求每个平台最多 1 个 key，占一行并受 4 行上限约束。
                         每行可用 @间隔 覆盖默认节奏（10s～24h，如 @30s / @5m，
                         默认窗口 10m、余额 50s）。没列出的来源不再抓取，
                         但凭据保留在设备里。
+  --cli-server URL      设置用于自动开始 7d 窗口的 CLI 服务器地址（不做鉴权），
+                        格式为 http://host[:port]（省略端口默认 8787），不能带路径、
+                        查询、fragment 或用户信息；末尾 / 会被规范化去掉。传空字符串 "" 清除并关闭
+                        自动开始；未配置时设备不发自动开始请求。
   --port PORT           手动指定串口；默认自动发现 Espressif 设备
 
 login 选项：
-  --provider NAME       claude（默认）/ chatgpt（别名 codex）/ antigravity
+  --provider NAME       claude（默认）/ chatgpt（别名 codex）/
+                        antigravity（别名 gemini、agy）
   --port PORT          手动指定串口；默认自动发现 Espressif 设备
   --no-browser          不自动打开浏览器
 
@@ -69,11 +78,20 @@ export const MAX_API_KEYS = 4;
 const MAX_API_KEY_LENGTH = 128;
 
 export const MAX_ROWS = 4;
+export const MERGED_BALANCE_ROW = "deepseek+openrouter";
 const ROW_SOURCES = ["chatgpt", "claude", "antigravity", "deepseek", "openrouter"];
-// 窗口来源；antigravity 只有每周额度（上游没有 5h 桶），所以单独限制窗口值。
-const WINDOW_SOURCES = ["chatgpt", "claude", "antigravity"];
-const FIVE_HOUR_SOURCES = ["chatgpt", "claude"];
-const ROW_WINDOWS = ["7d", "5h"];
+// 别名只用于输入，回显统一使用规范名。
+const SOURCE_ALIASES = new Map<string, string>([
+  ["gemini", "antigravity"],
+  ["agy", "antigravity"],
+]);
+// 窗口来源及各自支持的窗口：antigravity 区分 Gemini（7d）与 Claude/GPT
+// （3p-7d / 3p-5h）两个额度池，没有 Gemini 5h。
+const ROW_WINDOWS = new Map<string, readonly string[]>([
+  ["chatgpt", ["7d", "5h"]],
+  ["claude", ["7d", "5h"]],
+  ["antigravity", ["7d", "3p-7d", "3p-5h"]],
+]);
 const MIN_REFRESH_SECONDS = 10;
 const MAX_REFRESH_SECONDS = 24 * 60 * 60;
 
@@ -89,8 +107,8 @@ export function parseRefreshInterval(value: string): number {
   return seconds;
 }
 
-// 与固件 row_config.h 同一套语法：逗号分隔、顺序即行序，窗口行可带窗口
-// （antigravity 只有 7d）。
+// 与固件 row_config.h 同一套语法：逗号分隔、顺序即行序，窗口行可带窗口；余额行
+// 可写合并行 deepseek+openrouter；gemini/agy 是 antigravity 的别名，回显用规范名。
 // 在电脑侧先校验，避免把明显写错的配置下发到设备。
 export function parseRows(value: string): string {
   const tokens = value.split(",").map((token) => token.trim());
@@ -105,25 +123,100 @@ export function parseRows(value: string): string {
     if (interval !== undefined) parseRefreshInterval(interval);
     const parts = base.split(":");
     if (parts.length > 2) throw new CliError(`--rows 项格式错误：${token}`);
-    const [name, window] = parts;
-    if (!ROW_SOURCES.includes(name)) {
-      throw new CliError(`--rows 里有未知来源：${name}`);
+    const [rawName, window] = parts;
+    const name = SOURCE_ALIASES.get(rawName) ?? rawName;
+    const isMergedBalance = name === MERGED_BALANCE_ROW;
+    if (!isMergedBalance && !ROW_SOURCES.includes(name)) {
+      throw new CliError(`--rows 里有未知来源：${rawName}`);
     }
     if (window !== undefined) {
-      if (!WINDOW_SOURCES.includes(name)) {
-        throw new CliError(`${name} 不接受窗口后缀`);
-      }
-      if (!ROW_WINDOWS.includes(window)) {
-        throw new CliError(`窗口只接受 7d 或 5h：${window}`);
-      }
-      if (window === "5h" && !FIVE_HOUR_SOURCES.includes(name)) {
-        throw new CliError(`${name} 只支持 7d（没有 5 小时额度）`);
+      if (isMergedBalance) throw new CliError(`${name} 不接受窗口后缀`);
+      const allowedWindows = ROW_WINDOWS.get(name);
+      if (!allowedWindows) throw new CliError(`${name} 不接受窗口后缀`);
+      if (!allowedWindows.includes(window)) {
+        if (name === "antigravity" && window === "5h") {
+          throw new CliError(
+            "antigravity 不支持 5h（没有 Gemini 5 小时额度）；只支持 7d、3p-7d 或 3p-5h",
+          );
+        }
+        throw new CliError(
+          name === "antigravity"
+            ? `antigravity 的窗口只接受 7d、3p-7d 或 3p-5h：${window}`
+            : `窗口只接受 7d 或 5h：${window}`,
+        );
       }
     }
     const description = window === undefined ? name : `${name}:${window}`;
     return interval === undefined ? description : `${description}@${interval}`;
   });
   return normalized.join(",");
+}
+
+function isCanonicalIpv4(host: string): boolean {
+  const parts = host.split(".");
+  if (parts.length !== 4) return false;
+  return parts.every(
+    (part) => /^(?:0|[1-9][0-9]{0,2})$/.test(part) && Number(part) <= 255,
+  );
+}
+
+// 与固件一致：标准 URL 规范化后的主机若以数字结尾，就必须是标准四段十进制 IPv4。
+function isNonCanonicalNumericHost(host: string): boolean {
+  const lastLabel = host.replace(/\.+$/, "").split(".").at(-1) ?? "";
+  return /^(?:[0-9]+|0x[0-9a-f]*)$/i.test(lastLabel) && !isCanonicalIpv4(host);
+}
+
+// --cli-server 只接受 http://host[:port]（省略端口默认 8787，可带一个末尾 /）；
+// 空字符串表示清除。与解析串口前一致，电脑侧先拦掉无法下发或不合理的地址。
+export function parseCliServerUrl(value: string): string {
+  if (value === "") return "";
+  // 报错不回显原始地址：用户可能误把带密码的 URL 传进来。
+  const invalidMessage =
+    "--cli-server 应为 http://host[:port] 形式，端口范围为 1～65535（省略时默认 8787），不能带路径、查询、fragment 或用户信息（末尾 / 会规范化去掉）";
+  const match = /^http:\/\/([^/?#@\\\s]+)(\/)?$/i.exec(value);
+  if (!match) {
+    throw new CliError(invalidMessage);
+  }
+  const authority = match[1];
+  const colon = authority.lastIndexOf(":");
+  // 一个主机最多一个冒号（端口）；IPv6 字面量和空端口都拒绝。
+  if (colon >= 0 && authority.indexOf(":") !== colon) {
+    throw new CliError(invalidMessage);
+  }
+  const portText = colon >= 0 ? authority.slice(colon + 1) : "";
+  if (colon >= 0 && !/^[0-9]{1,5}$/.test(portText)) {
+    throw new CliError(invalidMessage);
+  }
+  const port = colon < 0 ? 8787 : Number(portText);
+  if (port < 1 || port > 65535) {
+    throw new CliError("--cli-server 的端口需在 1～65535 之间");
+  }
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    throw new CliError(invalidMessage);
+  }
+  if (
+    url.protocol !== "http:" ||
+    url.username !== "" ||
+    url.password !== "" ||
+    url.pathname !== "/" ||
+    url.search !== "" ||
+    url.hash !== "" ||
+    // 设备侧只解析 IPv4/主机名，不接受 IPv6 字面量；主机名长度上限与固件一致。
+    url.hostname.includes(":") ||
+    url.hostname.startsWith("[") ||
+    url.hostname.length > 63 ||
+    // 与固件共同的主机字符集；IDN 已被 Node URL 转成 punycode。
+    !/^[A-Za-z0-9._-]+$/.test(url.hostname) ||
+    // Node 可能保留 `127.0.0.1..` 这类非规范数字主机；它必须与固件一样被拒绝，
+    // 而 `0x` 这类标准 URL 会规范化的输入则按规范化后的主机判断。
+    isNonCanonicalNumericHost(url.hostname)
+  ) {
+    throw new CliError(invalidMessage);
+  }
+  return `http://${url.hostname}:${port}`;
 }
 
 // 同一平台最多 4 个 key：可重复传入，也可用逗号或换行分隔；重复 key 去重。
@@ -154,6 +247,51 @@ function redactSensitiveText(text: string): string {
     .replace(/eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g, "[JWT 已隐藏]");
 }
 
+// 合并余额行不支持单平台多账号。CLI 只知道本次传入的 key，设备已有 key 的情况
+// 由设备侧对最终配置做权威校验；这里只在能确定冲突时提前拒绝。
+function assertMergedBalanceKeys(
+  rows: string,
+  deepseekKeys: string[],
+  openrouterKeys: string[],
+): void {
+  const hasMergedRow = rows
+    .split(",")
+    .some((row) => row.split("@")[0] === MERGED_BALANCE_ROW);
+  if (!hasMergedRow) return;
+  const conflicts: string[] = [];
+  if (deepseekKeys.length > 1) {
+    conflicts.push(`DeepSeek 提供了 ${deepseekKeys.length} 个 key`);
+  }
+  if (openrouterKeys.length > 1) {
+    conflicts.push(`OpenRouter 提供了 ${openrouterKeys.length} 个 key`);
+  }
+  if (conflicts.length > 0) {
+    throw new CliError(
+      `合并行 ${MERGED_BALANCE_ROW} 要求每个平台最多 1 个 key；本次 ${conflicts.join("、")}`,
+    );
+  }
+}
+
+export type LoginProvider = "claude" | "chatgpt" | "antigravity";
+const LOGIN_PROVIDERS = new Map<string, LoginProvider>([
+  ["claude", "claude"],
+  ["chatgpt", "chatgpt"],
+  ["codex", "chatgpt"],
+  ["antigravity", "antigravity"],
+  ["gemini", "antigravity"],
+  ["agy", "antigravity"],
+]);
+
+export function parseLoginProvider(value: string): LoginProvider {
+  const provider = LOGIN_PROVIDERS.get(value);
+  if (!provider) {
+    throw new CliError(
+      "--provider 只接受 claude、chatgpt（别名 codex）、antigravity（别名 gemini、agy）",
+    );
+  }
+  return provider;
+}
+
 function printError(error: unknown): void {
   const primary = error instanceof Error ? error.message : String(error);
   console.error(`错误：${redactSensitiveText(primary)}`);
@@ -182,6 +320,7 @@ async function updateDevice(args: string[]): Promise<void> {
       "openrouter-key": { type: "string", multiple: true },
       "utc-offset": { type: "string" },
       rows: { type: "string" },
+      "cli-server": { type: "string" },
     },
   });
   const payload: Record<string, unknown> = { cmd: "configure" };
@@ -192,14 +331,20 @@ async function updateDevice(args: string[]): Promise<void> {
   if (deepseekKeys.length > 0) payload.deepseek_key = deepseekKeys.join("\n");
   if (openrouterKeys.length > 0) payload.openrouter_key = openrouterKeys.join("\n");
 
-  // 纯参数校验全部放在解析串口之前：写错 rows/时区/密钥时应先看到参数错误，
-  // 而不是「未发现串口」。
+  // 纯参数校验全部放在解析串口之前：写错 rows/时区/密钥/CLI 服务器时应先看到
+  // 参数错误，而不是「未发现串口」。
   if (values["utc-offset"] !== undefined) {
     payload.utc_offset_minutes = parseUtcOffset(values["utc-offset"]);
   }
 
   if (values.rows !== undefined) {
-    payload.rows = parseRows(values.rows);
+    const rows = parseRows(values.rows);
+    assertMergedBalanceKeys(rows, deepseekKeys, openrouterKeys);
+    payload.rows = rows;
+  }
+
+  if (values["cli-server"] !== undefined) {
+    payload.cli_server = parseCliServerUrl(values["cli-server"]);
   }
 
   // Wi-Fi：给了 --ssid 或 --password 才更新；改 SSID 而未给密码时交互补齐。
@@ -216,14 +361,14 @@ async function updateDevice(args: string[]): Promise<void> {
   const updatedFields = Object.keys(payload).filter((key) => key !== "cmd");
   if (updatedFields.length === 0) {
     throw new CliError(
-      "请至少指定一个要更新的参数：--ssid / --password / --deepseek-key / --openrouter-key / --utc-offset / --rows",
+      "请至少指定一个要更新的参数：--ssid / --password / --deepseek-key / --openrouter-key / --utc-offset / --rows / --cli-server",
     );
   }
 
   const port = await resolvePort(values.port);
 
   console.log("正在写入设备配置（不会触发 OAuth）……");
-  await requestDevice(port, payload, 20_000);
+  await requestDevice(port, payload);
   console.log(`更新完成（${updatedFields.join("、")}）`);
 }
 
@@ -238,22 +383,20 @@ async function loginDevice(args: string[]): Promise<void> {
       provider: { type: "string", default: "claude" },
     },
   });
-  if (!["claude", "codex", "chatgpt", "antigravity"].includes(values.provider)) {
-    throw new CliError("--provider 只接受 claude、chatgpt（兼容别名 codex）或 antigravity");
-  }
-  const isClaude = values.provider === "claude";
-  const isAntigravity = values.provider === "antigravity";
+  const provider = parseLoginProvider(values.provider);
+  const isClaude = provider === "claude";
+  const isAntigravity = provider === "antigravity";
   const port = await resolvePort(values.port);
   // 没权限时先报，别让用户走完浏览器授权才发现写不进设备。
   await assertPortAccessible(port);
   if (isClaude) {
-    const status = await requestDevice(port, { cmd: "status" }, 20_000);
+    const status = await requestDevice(port, { cmd: "status" });
     if (status.usage_provider !== "claude" && status.claude_supported !== true) {
       throw new DeviceError("请先烧录支持 Claude 的固件，再运行 login");
     }
   }
   if (isAntigravity) {
-    const status = await requestDevice(port, { cmd: "status" }, 20_000);
+    const status = await requestDevice(port, { cmd: "status" });
     if (!("antigravity_configured" in status)) {
       throw new DeviceError("请先烧录支持 Antigravity 的固件，再运行 login");
     }
@@ -314,11 +457,7 @@ async function loginDevice(args: string[]): Promise<void> {
   console.log(
     "OAuth 登录成功，正在下放凭据（token 不会写入电脑文件）……",
   );
-  const response = await requestDevice(
-    port,
-    loginPayload,
-    20_000,
-  );
+  const response = await requestDevice(port, loginPayload);
   const providerName = isClaude ? "Claude" : isAntigravity ? "Antigravity" : "ChatGPT";
   const accountLabel = String(response.account_id ?? tokens.accountId ?? "已更新");
   console.log(`${providerName} 登录凭据已写入设备：${accountLabel}`);
@@ -335,7 +474,7 @@ async function simpleCommand(command: Exclude<Command, "update" | "login">, args
   // CLI 名称可以保持面向用户的语义，串口协议则继续使用固件已有的命令名。
   const protocolCommand =
     command === "list" ? "status" : command === "fetchNow" ? "refresh" : command;
-  const response = await requestDevice(port, { cmd: protocolCommand }, 20_000);
+  const response = await requestDevice(port, { cmd: protocolCommand });
   const { request_id: _requestId, ok: _ok, ...safe } = response;
   console.log(JSON.stringify(safe, null, 2));
 }

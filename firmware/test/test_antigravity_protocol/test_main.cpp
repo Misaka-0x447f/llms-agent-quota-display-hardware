@@ -6,47 +6,68 @@ void tearDown() {}
 
 // 真实形状（protobuf JSON，小驼峰）：groups[].buckets[]，remainingFraction 是剩余比例。
 const char* kSummary =
-    R"({"groups":[{"displayName":"Gemini","buckets":[)"
+    R"({"groups":[)"
+    R"({"displayName":"Gemini Models","buckets":[)"
     R"({"bucketId":"gemini-5h","window":"5h","remainingFraction":0.8,"resetTime":"2026-11-25T21:00:00Z"},)"
     R"({"bucketId":"gemini-weekly","window":"weekly","remainingFraction":0.37,"resetTime":"2026-11-30T08:00:00Z"})"
+    R"(]},)"
+    R"({"displayName":"Claude and GPT models","buckets":[)"
+    R"({"bucketId":"3p-5h","window":"5h","remainingFraction":0.6,"resetTime":"2026-11-25T21:00:00Z"},)"
+    R"({"bucketId":"3p-weekly","window":"weekly","remainingFraction":0.5,"resetTime":"2026-11-30T08:00:00Z"})"
     R"(]}]})";
 
 // 每周桶映射成 7d 窗口：used = (1 - remaining) * 100，resetTime 换成 Unix 秒。
 void weekly_bucket_becomes_seven_day_window() {
-  antigravity::RateWindow seven;
-  TEST_ASSERT_TRUE(antigravity::parseQuotaSummary(kSummary, seven));
-  TEST_ASSERT_TRUE(seven.present);
-  TEST_ASSERT_EQUAL_FLOAT(63.0f, seven.usedPercent);
-  TEST_ASSERT_EQUAL_UINT32(7 * 86400, seven.durationSeconds);
-  TEST_ASSERT_EQUAL_UINT32(1796025600U, seven.resetAt);  // 2026-11-30T08:00:00Z
+  antigravity::QuotaSnapshot snapshot;
+  TEST_ASSERT_TRUE(antigravity::parseQuotaSummary(kSummary, snapshot));
+  TEST_ASSERT_TRUE(snapshot.geminiSevenStatus == antigravity::BucketStatus::kValid);
+  TEST_ASSERT_TRUE(snapshot.geminiSeven.present);
+  TEST_ASSERT_EQUAL_FLOAT(63.0f, snapshot.geminiSeven.usedPercent);
+  TEST_ASSERT_EQUAL_UINT32(7 * 86400, snapshot.geminiSeven.durationSeconds);
+  TEST_ASSERT_EQUAL_UINT32(1796025600U, snapshot.geminiSeven.resetAt);  // 2026-11-30T08:00:00Z
+  TEST_ASSERT_TRUE(snapshot.threePartySevenStatus == antigravity::BucketStatus::kValid);
+  TEST_ASSERT_EQUAL_FLOAT(50.0f, snapshot.threePartySeven.usedPercent);
+  TEST_ASSERT_TRUE(snapshot.threePartyFiveStatus == antigravity::BucketStatus::kValid);
+  TEST_ASSERT_EQUAL_UINT32(5 * 3600, snapshot.threePartyFive.durationSeconds);
+  TEST_ASSERT_EQUAL_FLOAT(40.0f, snapshot.threePartyFive.usedPercent);
+  // gemini-5h 不是本产品读取的窗口，不影响上面三个产物。
 }
 
-// 只认 Gemini 组：Claude/GPT 的 3p-weekly 再低也不能顶替。
-void third_party_buckets_are_ignored() {
+// 3p（Claude/GPT）桶和 Gemini 桶分别解析，不再忽略。
+void third_party_buckets_are_parsed_separately() {
   const char* json =
       R"({"groups":[{"buckets":[{"bucketId":"3p-weekly","window":"weekly",)"
       R"("remainingFraction":0.01,"resetTime":"2026-11-30T08:00:00Z"}]}]})";
-  antigravity::RateWindow seven;
-  TEST_ASSERT_FALSE(antigravity::parseQuotaSummary(json, seven));
+  antigravity::QuotaSnapshot snapshot;
+  TEST_ASSERT_TRUE(antigravity::parseQuotaSummary(json, snapshot));
+  TEST_ASSERT_TRUE(snapshot.geminiSevenStatus == antigravity::BucketStatus::kMissing);
+  TEST_ASSERT_TRUE(snapshot.threePartySevenStatus == antigravity::BucketStatus::kValid);
+  TEST_ASSERT_EQUAL_FLOAT(99.0f, snapshot.threePartySeven.usedPercent);
 }
 
-// 分模型/分档位的 weekly 桶不能被当成 Gemini 组额度。
+// 分模型/分档位的 weekly 桶不能被当成组额度。
 void model_specific_weekly_buckets_are_not_the_group_quota() {
   const char* json =
       R"({"groups":[{"buckets":[{"bucketId":"gemini-4-argon-weekly","window":"weekly",)"
       R"("remainingFraction":0.9,"resetTime":"2026-11-30T08:00:00Z"}]}]})";
-  antigravity::RateWindow seven;
-  TEST_ASSERT_FALSE(antigravity::parseQuotaSummary(json, seven));
+  antigravity::QuotaSnapshot snapshot;
+  TEST_ASSERT_TRUE(antigravity::parseQuotaSummary(json, snapshot));
+  TEST_ASSERT_TRUE(snapshot.geminiSevenStatus == antigravity::BucketStatus::kMissing);
+  TEST_ASSERT_TRUE(snapshot.threePartySevenStatus == antigravity::BucketStatus::kMissing);
+  TEST_ASSERT_TRUE(snapshot.sawAnyBucket);
 }
 
 // 上游可能外包一层 {"response": {...}}，也可能回 snake_case。
 void wrapped_and_snake_case_payloads_are_accepted() {
   const char* json =
       R"({"response":{"groups":[{"buckets":[{"bucket_id":"gemini-weekly",)"
-      R"("remaining_fraction":0.5,"reset_time":"2026-11-30T08:00:00Z"}]}]}})";
-  antigravity::RateWindow seven;
-  TEST_ASSERT_TRUE(antigravity::parseQuotaSummary(json, seven));
-  TEST_ASSERT_EQUAL_FLOAT(50.0f, seven.usedPercent);
+      R"("remaining_fraction":0.5,"reset_time":"2026-11-30T08:00:00Z"},)"
+      R"({"bucket_id":"3p-weekly","remaining_fraction":0.25,)"
+      R"("reset_time":"2026-11-30T08:00:00Z"}]}]}})";
+  antigravity::QuotaSnapshot snapshot;
+  TEST_ASSERT_TRUE(antigravity::parseQuotaSummary(json, snapshot));
+  TEST_ASSERT_EQUAL_FLOAT(50.0f, snapshot.geminiSeven.usedPercent);
+  TEST_ASSERT_EQUAL_FLOAT(75.0f, snapshot.threePartySeven.usedPercent);
 }
 
 // 只有 resetTime 没有 remainingFraction 的桶是「已耗尽」，不是未知。
@@ -54,27 +75,213 @@ void exhausted_bucket_without_fraction_counts_as_full_usage() {
   const char* json =
       R"({"groups":[{"buckets":[{"bucketId":"gemini-weekly",)"
       R"("resetTime":"2026-11-30T08:00:00Z"}]}]})";
-  antigravity::RateWindow seven;
-  TEST_ASSERT_TRUE(antigravity::parseQuotaSummary(json, seven));
-  TEST_ASSERT_EQUAL_FLOAT(100.0f, seven.usedPercent);
+  antigravity::QuotaSnapshot snapshot;
+  TEST_ASSERT_TRUE(antigravity::parseQuotaSummary(json, snapshot));
+  TEST_ASSERT_TRUE(snapshot.geminiSevenStatus == antigravity::BucketStatus::kValid);
+  TEST_ASSERT_EQUAL_FLOAT(100.0f, snapshot.geminiSeven.usedPercent);
 }
 
 // 没有任何一个桶带重置时间时不能编造窗口。
 void bucket_without_fraction_or_reset_is_not_a_window() {
   const char* json = R"({"groups":[{"buckets":[{"bucketId":"gemini-weekly"}]}]})";
-  antigravity::RateWindow seven;
-  TEST_ASSERT_FALSE(antigravity::parseQuotaSummary(json, seven));
+  antigravity::QuotaSnapshot snapshot;
+  TEST_ASSERT_TRUE(antigravity::parseQuotaSummary(json, snapshot));
+  TEST_ASSERT_TRUE(snapshot.geminiSevenStatus == antigravity::BucketStatus::kInvalid);
+  TEST_ASSERT_TRUE(snapshot.sawAnyBucket);
 }
 
-// 非法响应（坏 JSON、越界比例、缺组）一律失败，调用方保留旧值。
-void malformed_summaries_are_rejected() {
-  antigravity::RateWindow seven;
-  TEST_ASSERT_FALSE(antigravity::parseQuotaSummary("{not json", seven));
-  TEST_ASSERT_FALSE(antigravity::parseQuotaSummary(R"({"groups":[]})", seven));
-  TEST_ASSERT_FALSE(antigravity::parseQuotaSummary(
+// 1970-01-01T00:00:00Z 是 agy 表示「窗口还没开始」的时间戳；按未知倒计时处理。
+void unstarted_bucket_epoch_zero_is_unknown() {
+  const char* json =
+      R"({"groups":[{"buckets":[)"
+      R"({"bucketId":"3p-5h","window":"5h","remainingFraction":1,)"
+      R"("resetTime":"1970-01-01T00:00:00Z"},)"
+      R"({"bucketId":"3p-weekly","window":"weekly","remainingFraction":1,)"
+      R"("resetTime":"1970-01-01T00:00:00.000Z"}]}]})";
+  antigravity::QuotaSnapshot snapshot;
+  TEST_ASSERT_TRUE(antigravity::parseQuotaSummary(json, snapshot));
+  TEST_ASSERT_TRUE(snapshot.threePartyFiveStatus == antigravity::BucketStatus::kValid);
+  TEST_ASSERT_TRUE(snapshot.threePartyFive.present);
+  TEST_ASSERT_EQUAL_UINT32(0, snapshot.threePartyFive.resetAt);
+  TEST_ASSERT_EQUAL_FLOAT(0.0f, snapshot.threePartyFive.usedPercent);
+  TEST_ASSERT_TRUE(snapshot.threePartySevenStatus == antigravity::BucketStatus::kValid);
+  TEST_ASSERT_EQUAL_UINT32(0, snapshot.threePartySeven.resetAt);
+}
+
+// disabled 桶（通常是 3p weekly 用尽后 3p-5h 被禁用）不能显示成 100%。
+void disabled_bucket_is_not_usable() {
+  const char* json =
+      R"({"groups":[{"buckets":[)"
+      R"({"bucketId":"3p-weekly","remainingFraction":0,"resetTime":"2026-11-30T08:00:00Z"},)"
+      R"({"bucketId":"3p-5h","disabled":true,"remainingFraction":1,"resetTime":"2026-11-25T21:00:00Z"})"
+      R"(]}]})";
+  antigravity::QuotaSnapshot snapshot;
+  TEST_ASSERT_TRUE(antigravity::parseQuotaSummary(json, snapshot));
+  TEST_ASSERT_TRUE(snapshot.threePartySevenStatus == antigravity::BucketStatus::kValid);
+  TEST_ASSERT_EQUAL_FLOAT(100.0f, snapshot.threePartySeven.usedPercent);
+  TEST_ASSERT_TRUE(snapshot.threePartyFiveStatus == antigravity::BucketStatus::kDisabled);
+  TEST_ASSERT_FALSE(snapshot.threePartyFive.present);
+  TEST_ASSERT_TRUE(snapshot.threePartyFive.disabled);
+}
+
+// 7d 桶也可能被上游标 disabled；它同样不能当成「窗口缺失」去触发自动开始。
+void disabled_seven_day_bucket_is_marked_not_present() {
+  const char* json =
+      R"({"groups":[{"buckets":[)"
+      R"({"bucketId":"gemini-weekly","disabled":true,"remainingFraction":1,"resetTime":"2026-11-30T08:00:00Z"},)"
+      R"({"bucketId":"3p-weekly","remainingFraction":0.5,"resetTime":"2026-11-30T08:00:00Z"})"
+      R"(]}]})";
+  antigravity::QuotaSnapshot snapshot;
+  TEST_ASSERT_TRUE(antigravity::parseQuotaSummary(json, snapshot));
+  TEST_ASSERT_TRUE(snapshot.geminiSevenStatus == antigravity::BucketStatus::kDisabled);
+  TEST_ASSERT_FALSE(snapshot.geminiSeven.present);
+  TEST_ASSERT_TRUE(snapshot.geminiSeven.disabled);
+  TEST_ASSERT_TRUE(snapshot.threePartySevenStatus == antigravity::BucketStatus::kValid);
+}
+
+// 一个响应里只出现部分窗口：其余窗口记为缺失，不影响已有的那组。
+void snapshot_can_be_partial() {
+  const char* json =
+      R"({"groups":[{"buckets":[{"bucketId":"gemini-weekly",)"
+      R"("remainingFraction":0.4,"resetTime":"2026-11-30T08:00:00Z"}]}]})";
+  antigravity::QuotaSnapshot snapshot;
+  TEST_ASSERT_TRUE(antigravity::parseQuotaSummary(json, snapshot));
+  TEST_ASSERT_TRUE(snapshot.geminiSevenStatus == antigravity::BucketStatus::kValid);
+  TEST_ASSERT_TRUE(snapshot.threePartySevenStatus == antigravity::BucketStatus::kMissing);
+  TEST_ASSERT_TRUE(snapshot.threePartyFiveStatus == antigravity::BucketStatus::kMissing);
+}
+
+// 某个已知桶形状坏掉时记录 kInvalid，不拖累同一响应里的另一组。
+void invalid_bucket_does_not_break_other_windows() {
+  const char* json =
+      R"({"groups":[{"buckets":[)"
+      R"({"bucketId":"gemini-weekly","remainingFraction":1.4,"resetTime":"2026-11-30T08:00:00Z"},)"
+      R"({"bucketId":"3p-weekly","remainingFraction":0.5,"resetTime":"2026-11-30T08:00:00Z"})"
+      R"(]}]})";
+  antigravity::QuotaSnapshot snapshot;
+  TEST_ASSERT_TRUE(antigravity::parseQuotaSummary(json, snapshot));
+  TEST_ASSERT_TRUE(snapshot.geminiSevenStatus == antigravity::BucketStatus::kInvalid);
+  TEST_ASSERT_FALSE(snapshot.geminiSeven.present);
+  TEST_ASSERT_TRUE(snapshot.threePartySevenStatus == antigravity::BucketStatus::kValid);
+}
+
+// 自动开始只关心已配置的 7d 窗口是否缺失；显式 disabled 不是缺失。
+void missing_monitored_seven_day_is_detected() {
+  antigravity::QuotaSnapshot snapshot;
+  snapshot.geminiSevenStatus = antigravity::BucketStatus::kValid;
+  snapshot.threePartySevenStatus = antigravity::BucketStatus::kMissing;
+  TEST_ASSERT_TRUE(antigravity::missingMonitoredSevenDay(snapshot, false, true));
+  TEST_ASSERT_FALSE(antigravity::missingMonitoredSevenDay(snapshot, true, false));
+  snapshot.geminiSevenStatus = antigravity::BucketStatus::kMissing;
+  snapshot.threePartySevenStatus = antigravity::BucketStatus::kValid;
+  TEST_ASSERT_TRUE(antigravity::missingMonitoredSevenDay(snapshot, true, false));
+  TEST_ASSERT_FALSE(antigravity::missingMonitoredSevenDay(snapshot, false, true));
+  snapshot.geminiSevenStatus = antigravity::BucketStatus::kDisabled;
+  TEST_ASSERT_FALSE(antigravity::missingMonitoredSevenDay(snapshot, true, false));
+}
+
+// 缺失回退只适用于没有配置 5h 的场景；配置了 5h 时缺失不能拿 7d 回退覆盖它。
+void missing_seven_day_fallback_requires_no_configured_five_hour() {
+  antigravity::QuotaSnapshot snapshot;
+  snapshot.geminiSevenStatus = antigravity::BucketStatus::kMissing;
+  snapshot.threePartySevenStatus = antigravity::BucketStatus::kValid;
+  snapshot.threePartyFiveStatus = antigravity::BucketStatus::kMissing;
+  TEST_ASSERT_TRUE(antigravity::missingSevenDayFallback(snapshot, true, false, false));
+  TEST_ASSERT_FALSE(antigravity::missingSevenDayFallback(snapshot, true, false, true));
+  snapshot.geminiSevenStatus = antigravity::BucketStatus::kValid;
+  snapshot.threePartySevenStatus = antigravity::BucketStatus::kMissing;
+  TEST_ASSERT_TRUE(antigravity::missingSevenDayFallback(snapshot, false, true, false));
+  TEST_ASSERT_FALSE(antigravity::missingSevenDayFallback(snapshot, false, true, true));
+}
+
+// 单行监视时缺失也能由 CLI server 触发；坏桶、未配置 server 仍按原策略拒绝。
+void snapshot_acceptance_covers_missing_7d_and_bad_buckets() {
+  TEST_ASSERT_TRUE(antigravity::acceptAntigravitySnapshot(true, false, false, false, false));
+  TEST_ASSERT_TRUE(antigravity::acceptAntigravitySnapshot(false, false, true, true, true));
+  TEST_ASSERT_FALSE(antigravity::acceptAntigravitySnapshot(false, false, true, true, false));
+  TEST_ASSERT_FALSE(antigravity::acceptAntigravitySnapshot(false, false, false, true, true));
+  TEST_ASSERT_FALSE(antigravity::acceptAntigravitySnapshot(false, false, true, false, true));
+  TEST_ASSERT_FALSE(antigravity::acceptAntigravitySnapshot(true, true, true, true, true));
+  TEST_ASSERT_FALSE(antigravity::acceptAntigravitySnapshot(true, true, false, false, false));
+}
+
+// 结构上没有任何 bucket 才是解析失败；已出现但坏掉的桶要保留给源级策略。
+void summaries_without_buckets_are_rejected() {
+  antigravity::QuotaSnapshot snapshot;
+  TEST_ASSERT_FALSE(antigravity::parseQuotaSummary("{not json", snapshot));
+  TEST_ASSERT_FALSE(antigravity::parseQuotaSummary(R"({"groups":[]})", snapshot));
+  TEST_ASSERT_FALSE(antigravity::parseQuotaSummary(R"({"groups":[{"buckets":[]}]})", snapshot));
+}
+
+// 坏桶证据不能被丢掉：即使只有一个桶且损坏，也要把 kInvalid 交给调用方。
+void invalid_only_snapshot_is_preserved() {
+  antigravity::QuotaSnapshot snapshot;
+  TEST_ASSERT_TRUE(antigravity::parseQuotaSummary(
       R"({"groups":[{"buckets":[{"bucketId":"gemini-weekly","remainingFraction":1.4,)"
       R"("resetTime":"2026-11-30T08:00:00Z"}]}]})",
-      seven));
+      snapshot));
+  TEST_ASSERT_TRUE(snapshot.geminiSevenStatus == antigravity::BucketStatus::kInvalid);
+  TEST_ASSERT_TRUE(snapshot.sawAnyBucket);
+}
+
+// 只出现被忽略的 gemini-5h 也算解析成功：配置了 CLI 的缺失 7d 仍可触发自动开始。
+void ignored_bucket_supports_missing_seven_day_fallback() {
+  const char* json =
+      R"({"groups":[{"buckets":[{"bucketId":"gemini-5h","remainingFraction":1,)"
+      R"("resetTime":"2026-11-30T08:00:00Z"}]}]})";
+  antigravity::QuotaSnapshot snapshot;
+  TEST_ASSERT_TRUE(antigravity::parseQuotaSummary(json, snapshot));
+  TEST_ASSERT_TRUE(snapshot.sawAnyBucket);
+  TEST_ASSERT_TRUE(snapshot.geminiSevenStatus == antigravity::BucketStatus::kMissing);
+  TEST_ASSERT_TRUE(antigravity::missingSevenDayFallback(snapshot, true, false, false));
+  TEST_ASSERT_TRUE(snapshot.anyUsableIgnoredBucket);
+  TEST_ASSERT_TRUE(antigravity::acceptAntigravitySnapshot(false, false, true, true, true));
+  TEST_ASSERT_FALSE(antigravity::acceptAntigravitySnapshot(false, false, false, true, true));
+}
+
+// 另一台主机报告已配置 7d 损坏时，缺失回退必须被拦住。
+void missing_fallback_is_blocked_by_another_hosts_invalid() {
+  antigravity::QuotaSnapshot missing;
+  missing.geminiSevenStatus = antigravity::BucketStatus::kMissing;
+  const uint32_t geminiInvalid = 1u << 0;
+  TEST_ASSERT_TRUE(antigravity::missingFallbackBlockedByInvalid(geminiInvalid, missing, true,
+                                                                 false, false));
+  TEST_ASSERT_FALSE(antigravity::missingFallbackBlockedByInvalid(1u << 1, missing, true, false,
+                                                                  false));
+  missing.geminiSevenStatus = antigravity::BucketStatus::kValid;
+  TEST_ASSERT_FALSE(antigravity::missingFallbackBlockedByInvalid(geminiInvalid, missing, true,
+                                                                  false, false));
+}
+
+// 已配置的 3p-5h 被另一台主机报 kInvalid、best 缺失时，缺失阻断也必须覆盖它。
+void missing_fallback_blocks_three_party_five_hour_invalid() {
+  antigravity::QuotaSnapshot missing;
+  missing.geminiSevenStatus = antigravity::BucketStatus::kValid;
+  missing.threePartyFiveStatus = antigravity::BucketStatus::kMissing;
+  TEST_ASSERT_TRUE(antigravity::missingFallbackBlockedByInvalid(
+      1u << 2, missing, true, false, true));
+  TEST_ASSERT_FALSE(antigravity::missingFallbackBlockedByInvalid(
+      1u << 2, missing, true, false, false));
+}
+
+// 空字符串 bucketId 不是有效的启动依据，不能进入缺失回退。
+void empty_bucket_id_does_not_support_fallback() {
+  const char* json =
+      R"({"groups":[{"buckets":[{"bucketId":"","disabled":true}]}]})";
+  antigravity::QuotaSnapshot snapshot;
+  TEST_ASSERT_FALSE(antigravity::parseQuotaSummary(json, snapshot));
+}
+
+// ignored 桶只有桶 ID、没有可用内容时不能触发缺失回退。
+void invalid_ignored_bucket_does_not_support_fallback() {
+  const char* json =
+      R"({"groups":[{"buckets":[{"bucketId":"gemini-5h"}]}]})";
+  antigravity::QuotaSnapshot snapshot;
+  TEST_ASSERT_TRUE(antigravity::parseQuotaSummary(json, snapshot));
+  TEST_ASSERT_TRUE(snapshot.sawAnyBucket);
+  TEST_ASSERT_FALSE(snapshot.anyUsableIgnoredBucket);
+  TEST_ASSERT_TRUE(antigravity::missingSevenDayFallback(snapshot, true, false, false));
+  TEST_ASSERT_FALSE(antigravity::acceptAntigravitySnapshot(false, false, true, true, false));
 }
 
 // 档位：paidTier 优先于 currentTier（免费账号也会报 currentTier=free-tier）。
@@ -184,9 +391,10 @@ void zero_balance_is_recognised_only_with_a_minimum() {
 
 // 切换条件：只有周额度用尽才切到充值余额（余额低于 minimum 不再触发切换）。
 void overage_switches_only_on_exhaustion() {
-  antigravity::RateWindow seven;
+  antigravity::QuotaSnapshot snapshot;
+  TEST_ASSERT_TRUE(antigravity::parseQuotaSummary(kSummary, snapshot));
+  antigravity::RateWindow seven = snapshot.geminiSeven;
   antigravity::Credits credits;
-  TEST_ASSERT_TRUE(antigravity::parseQuotaSummary(kSummary, seven));
   // 还有 37% 额度，也没有充值余额信息：正常显示百分比。
   TEST_ASSERT_FALSE(antigravity::overageMode(seven, credits));
 
@@ -232,12 +440,26 @@ void overage_threshold_matches_the_rounded_percent() {
 int main() {
   UNITY_BEGIN();
   RUN_TEST(weekly_bucket_becomes_seven_day_window);
-  RUN_TEST(third_party_buckets_are_ignored);
+  RUN_TEST(third_party_buckets_are_parsed_separately);
   RUN_TEST(model_specific_weekly_buckets_are_not_the_group_quota);
   RUN_TEST(wrapped_and_snake_case_payloads_are_accepted);
   RUN_TEST(exhausted_bucket_without_fraction_counts_as_full_usage);
   RUN_TEST(bucket_without_fraction_or_reset_is_not_a_window);
-  RUN_TEST(malformed_summaries_are_rejected);
+  RUN_TEST(unstarted_bucket_epoch_zero_is_unknown);
+  RUN_TEST(disabled_bucket_is_not_usable);
+  RUN_TEST(disabled_seven_day_bucket_is_marked_not_present);
+  RUN_TEST(snapshot_can_be_partial);
+  RUN_TEST(invalid_bucket_does_not_break_other_windows);
+  RUN_TEST(missing_monitored_seven_day_is_detected);
+  RUN_TEST(missing_seven_day_fallback_requires_no_configured_five_hour);
+  RUN_TEST(snapshot_acceptance_covers_missing_7d_and_bad_buckets);
+  RUN_TEST(summaries_without_buckets_are_rejected);
+  RUN_TEST(invalid_only_snapshot_is_preserved);
+  RUN_TEST(ignored_bucket_supports_missing_seven_day_fallback);
+  RUN_TEST(missing_fallback_is_blocked_by_another_hosts_invalid);
+  RUN_TEST(missing_fallback_blocks_three_party_five_hour_invalid);
+  RUN_TEST(invalid_ignored_bucket_does_not_support_fallback);
+  RUN_TEST(empty_bucket_id_does_not_support_fallback);
   RUN_TEST(plan_prefers_paid_tier);
   RUN_TEST(credits_are_converted_from_hundredths);
   RUN_TEST(credits_accept_numbers_and_ignore_other_types);

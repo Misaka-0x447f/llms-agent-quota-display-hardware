@@ -1,0 +1,137 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Windows CLI 服务器（托盘）— 已确认设计</title>
+<style>
+  :root { color-scheme: dark; }
+  body { margin: 0; padding: 26px 26px 40px; background: #14161a; color: #e6e8ee;
+         font: 14px/1.6 -apple-system, "Segoe UI", "PingFang SC", "Noto Sans CJK SC", sans-serif; }
+  h1 { font-size: 20px; margin: 0 0 4px; }
+  .sub { color: #9aa3b2; margin: 0 0 22px; max-width: 980px; }
+  .grid { display: flex; flex-wrap: wrap; gap: 22px; align-items: flex-start; }
+  .card { background: #1c1f25; border: 1px solid #2b303a; border-radius: 12px; padding: 16px; width: 420px; }
+  .card.wide { width: 640px; }
+  .card h2 { font-size: 14px; margin: 0 0 8px; font-weight: 600; }
+  .note { color: #9aa3b2; font-size: 12px; margin: 10px 0 0; }
+  .tag { display: inline-block; font-size: 11px; color: #9aa3b2; border: 1px solid #3a404c;
+         border-radius: 999px; padding: 1px 8px; margin-left: 6px; vertical-align: 2px; }
+  code { color: #e6e8ee; background: #23272f; padding: 1px 5px; border-radius: 4px; }
+  pre { margin: 8px 0 0; padding: 10px 12px; background: #15181d; border: 1px solid #2b303a;
+        border-radius: 8px; overflow: auto; color: #cbd5e3; font: 12px/1.55 ui-monospace, Menlo, Consolas, monospace; }
+  .tray-demo { position: relative; height: 236px; }
+  .taskbar { position: absolute; left: 0; right: 0; bottom: 0; height: 44px;
+             background: #1b1d22; border: 1px solid #2b303a; border-radius: 8px;
+             display: flex; align-items: center; justify-content: flex-end; padding: 0 12px; }
+  .tray { width: 30px; height: 30px; border-radius: 6px; display: grid; place-items: center;
+          background: #2a2e36; }
+  .tray svg { width: 20px; height: 20px; }
+  .menu { position: absolute; right: 12px; bottom: 52px; width: 280px; padding: 6px; z-index: 2;
+          background: #24272e; border: 1px solid #3a404c; border-radius: 10px;
+          box-shadow: 0 8px 24px rgba(0,0,0,.45); font-size: 13px; }
+  .menu .item { padding: 7px 10px; border-radius: 6px; color: #e6e8ee; white-space: nowrap; }
+  .menu .item.hover { background: #343945; }
+  .menu .sep { height: 1px; background: #3a404c; margin: 5px 6px; }
+  .menu .muted { color: #9aa3b2; }
+  .steps { display: grid; gap: 8px; }
+  .step { display: flex; gap: 10px; align-items: flex-start; }
+  .num { flex: none; width: 22px; height: 22px; border-radius: 999px; background: #2a2e36;
+         display: grid; place-items: center; font-size: 12px; color: #d8f3ff; }
+  .flow { display: flex; align-items: stretch; gap: 10px; flex-wrap: wrap; }
+  .node { flex: 1 1 150px; background: #15181d; border: 1px solid #2b303a; border-radius: 8px;
+          padding: 10px; font-size: 12px; color: #cbd5e3; }
+  .node b { display: block; color: #e6e8ee; margin-bottom: 3px; }
+  .arrow { align-self: center; color: #7fd1a8; font-size: 18px; }
+  .ok { color: #7fd1a8; }
+  .warn { color: #e6c07b; }
+  .table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  .table th, .table td { text-align: left; padding: 8px 6px; border-bottom: 1px solid #2b303a;
+                         vertical-align: top; }
+  .table th { color: #9aa3b2; font-weight: 500; }
+</style>
+</head>
+<body>
+<h1>Windows CLI 服务器（托盘）— 已确认设计</h1>
+<p class="sub">这是已确认的设计稿，不是 Windows 实机截图；实际效果以服务器和实机验收为准。服务器是单个自包含 Windows exe，运行后除托盘图标外不显示控制台或主窗口。
+  验证用 Windows 10/11 x64；当前 Linux 环境只能验证协议、触发逻辑和交叉编译，托盘/开机启动/真实 CLI 需要 Windows 实机验收。</p>
+
+<div class="grid">
+  <div class="card">
+    <h2>托盘与右键菜单 <span class="tag">平时只有图标</span></h2>
+    <div class="tray-demo">
+      <div class="menu">
+        <div class="item hover">复制设备地址</div>
+        <div class="item muted">http://192.168.50.10:8787</div>
+        <div class="sep"></div>
+        <div class="item">打开配置文件夹</div>
+        <div class="item">打开日志</div>
+        <div class="sep"></div>
+        <div class="item">退出</div>
+      </div>
+      <div class="taskbar">
+      <div class="tray" title="QuotaCliServer">
+        <svg viewBox="0 0 24 24" aria-hidden="true">
+          <rect x="2.5" y="4" width="19" height="14" rx="3" fill="#d8f3ff"/>
+          <rect x="5" y="7" width="14" height="8" rx="1.5" fill="#05070a"/>
+          <path d="M7 12.5h2.6l1.2-2.6 1.8 4.2 1.3-2.4H17" fill="none" stroke="#d8f3ff" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+          <rect x="8" y="19.4" width="8" height="1.6" rx=".8" fill="#d8f3ff"/>
+        </svg>
+      </div>
+      </div>
+    </div>
+    <p class="note">左键不打开窗口；右键才出现菜单。菜单项「复制设备地址」把当前局域网地址复制到剪贴板，设备配置直接粘贴。
+      图标先用一个简单的额度屏图标，之后可换。</p>
+  </div>
+
+  <div class="card">
+    <h2>自安装和开机启动 <span class="tag">不需要管理员</span></h2>
+    <div class="steps">
+      <div class="step"><div class="num">1</div><div>双击下载的单个 exe。没有安装向导，没有控制台窗口。</div></div>
+      <div class="step"><div class="num">2</div><div>把自己复制到 <code>%LOCALAPPDATA%\Programs\QuotaCliServer\quota-cli-server.exe</code>。</div></div>
+      <div class="step"><div class="num">3</div><div>写入当前用户的启动项（<code>HKCU\Software\Microsoft\Windows\CurrentVersion\Run</code>），关闭后下次登录自动起来。</div></div>
+      <div class="step"><div class="num">4</div><div>启动已安装的副本，托盘出现图标；原下载文件可以删掉。</div></div>
+    </div>
+    <p class="note">首次运行 Windows 防火墙会弹一次「允许访问」；允许后设备才能连上。不会自动改系统防火墙规则，也不需要管理员权限。</p>
+  </div>
+
+  <div class="card wide">
+    <h2>设备触发流程 <span class="tag">仅 7d、仅 rows 中已配置的来源</span></h2>
+    <div class="steps">
+      <div class="step"><div class="num">1</div><div><b>设备抓用量</b><br>7d 窗口缺失、reset 未知/已过期，或 100% 剩余且 reset 时间在连续抓取间后移。</div></div>
+      <div class="step"><div class="num">2</div><div><b>设备发命令</b><br><code>POST http://&lt;Windows IP&gt;:8787/warmup</code><br><code>{"target":"antigravity-3p","window":"7d"}</code></div></div>
+      <div class="step"><div class="num">3</div><div><b>服务器执行</b><br>内置命令：ChatGPT 用 Codex CLI，Antigravity 用 agy CLI；完成后返回 <code>{"ok":true}</code> 或 <code>{"ok":false,"error":"..."}</code>。</div></div>
+      <div class="step"><div class="num">4</div><div><b>设备收尾</b><br>成功：重新抓取用量；失败：该行第二屏显示「自动触发倒计时失败」，后续自动重试。若该行来源本身随后出错，优先显示来源错误。</div></div>
+    </div>
+    <p class="note">5h 窗口不触发。Claude 本轮服务器不支持（<code>claude -p</code> 不计入订阅窗口）；设备直接跳过 <code>claude:7d</code>，不发请求、不显示失败；服务器收到 <code>claude</code> 也只会返回 <code>ok:false</code>。
+      一个目标（如 <code>antigravity-3p</code>）只发一次，不会因为 7d/5h 两行重复。</p>
+  </div>
+
+  <div class="card wide">
+    <h2>内置命令与配置覆盖 <span class="tag">默认开箱即用</span></h2>
+    <table class="table">
+      <tr><th>设备 target</th><th>对应窗口</th><th>服务器内置动作</th></tr>
+      <tr><td><code>chatgpt</code></td><td><code>chatgpt:7d</code></td><td>Codex CLI：<code>codex exec --ephemeral --json ...</code>，按 <code>~/.codex/models_cache.json</code> 选最轻模型；约 12k 输入 tokens/次。</td></tr>
+      <tr><td><code>antigravity-gemini</code></td><td><code>antigravity:7d</code></td><td>agy CLI：<code>agy -p "hi" --model &lt;Gemini 池模型&gt;</code>，从 <code>agy models</code> 选最轻的 Gemini 模型。</td></tr>
+      <tr><td><code>antigravity-3p</code></td><td><code>antigravity:3p-7d</code></td><td>agy CLI：<code>agy -p "hi" --model &lt;Claude/GPT 池模型&gt;</code>，从 <code>agy models</code> 选最轻的 Claude/GPT 模型。</td></tr>
+      <tr><td><code>claude</code></td><td><code>claude:7d</code></td><td class="warn">本轮不支持；返回失败。</td></tr>
+    </table>
+    <p class="note">可选配置文件 <code>%APPDATA%\QuotaCliServer\config.json</code>，用于覆盖端口、CLI 路径、模型、工作目录和超时。不配时自动检测；配置项以实际实现文档为准。</p>
+<pre>{
+  "port": 8787,
+  "codex": { "path": "", "model": "" },
+  "antigravity": { "path": "", "gemini_model": "", "three_party_model": "" },
+  "workdir": "",
+  "command_timeout_seconds": 180
+}</pre>
+  </div>
+</div>
+
+<div class="card wide" style="margin-top:22px">
+  <h2>设备侧新增配置</h2>
+  <pre>--rows "chatgpt:7d,antigravity:7d,antigravity:3p-7d,deepseek+openrouter"
+--cli-server http://192.168.50.10:8787</pre>
+  <p class="note">只配地址、不做鉴权。未配置 <code>--cli-server</code> 时设备不发自动初始化命令，行为与现在一致。
+    设备上的账号要与 Windows 上 Codex CLI / agy CLI 登录的账号是同一个订阅，否则启动的是另一个账号的窗口。</p>
+</div>
+</body>
+</html>

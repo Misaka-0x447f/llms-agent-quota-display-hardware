@@ -30,6 +30,8 @@ struct Input {
   float usedPercent = 0;
   uint32_t nowEpoch = 0;         // 0 表示时钟还没同步
   const char* badge = nullptr;   // 单个字母；nullptr 或空串表示不画
+  // Antigravity 的 Claude/GPT（3p）行：不画底块/外框，只剩白色 C。
+  bool badgePlain = false;
   // 充值形态：不画配速，右侧显示余额（credits ÷ 100）。
   bool creditMode = false;
   bool creditsKnown = false;
@@ -64,13 +66,20 @@ inline void formatDurationText(uint32_t seconds, bool extended, char* out, size_
 // 反色小徽标：白底实心块 + 用背景色擦出来的字母。
 // 方块 9×12：比 7×14 的字格宽 2px，顶部比大写字母墨迹再高 1px，
 // 让字母上下各留 1px 白边（横向约 2px）。
+// plain=true 时不画底块/外框，只用行字体在徽标位画白色字母；Antigravity 3p 用这个
+// 和 Gemini 的整反色 G 区分。
 inline void drawBadge(u8g2_t* u8g2, int16_t x, int16_t baseline, const char* letter,
-                      const uint8_t* font) {
+                      const uint8_t* font, bool plain = false) {
+  u8g2_SetFont(u8g2, font);
   u8g2_SetDrawColor(u8g2, 1);
+  if (plain) {
+    u8g2_DrawStr(u8g2, static_cast<u8g2_uint_t>(x + 1), static_cast<u8g2_uint_t>(baseline),
+                 letter);
+    return;
+  }
   u8g2_DrawBox(u8g2, x, static_cast<u8g2_uint_t>(baseline - 11), quota::kBadgeWidth,
                quota::kBadgeHeight);
   u8g2_SetDrawColor(u8g2, 0);
-  u8g2_SetFont(u8g2, font);
   u8g2_DrawStr(u8g2, static_cast<u8g2_uint_t>(x + 1), static_cast<u8g2_uint_t>(baseline),
                letter);
   u8g2_SetDrawColor(u8g2, 1);
@@ -82,7 +91,7 @@ inline void drawWindowRow(u8g2_t* u8g2, int16_t y, const Input& in, const uint8_
   // 没有数据时也占住这一行：留一片空白会让该行的 loading 线看起来属于下一行。
   // 余额行的 `--` 就是这样处理的，这里保持一致。
   if (!in.present) {
-    if (hasBadge) drawBadge(u8g2, 0, y, in.badge, font);
+    if (hasBadge) drawBadge(u8g2, 0, y, in.badge, font, in.badgePlain);
     const int16_t resetX = hasBadge ? quota::kBadgeAdvance : 0;
     u8g2_DrawStr(u8g2, static_cast<u8g2_uint_t>(resetX), static_cast<u8g2_uint_t>(y), "[--]");
     const int16_t dashX = static_cast<int16_t>(quota::kRowWidth - u8g2_GetStrWidth(u8g2, "--"));
@@ -139,7 +148,7 @@ inline void drawWindowRow(u8g2_t* u8g2, int16_t y, const Input& in, const uint8_
       hasDelta ? u8g2_GetStrWidth(u8g2, delta) : 0,
       in.creditMode ? u8g2_GetStrWidth(u8g2, in.creditsKnown ? amount : "--") : 0,
       in.creditMode);
-  if (layout.showBadge) drawBadge(u8g2, layout.badgeX, y, in.badge, font);
+  if (layout.showBadge) drawBadge(u8g2, layout.badgeX, y, in.badge, font, in.badgePlain);
   if (layout.showReset) {
     u8g2_DrawStr(u8g2, static_cast<u8g2_uint_t>(layout.resetX), static_cast<u8g2_uint_t>(y),
                  reset);

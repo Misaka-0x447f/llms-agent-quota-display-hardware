@@ -15,6 +15,9 @@ struct RateWindow {
   float usedPercent = 0;
   uint32_t resetAt = 0;
   uint32_t durationSeconds = 0;
+  // 上游明确 disabled（目前只有 Antigravity 的 3p-5h 等桶使用）：display 上按缺失
+  // 处理，但自动开始不能把它当成「窗口缺失」去初始化。
+  bool disabled = false;
 };
 
 inline bool integer(const cJSON* value, double min, double max) {

@@ -74,6 +74,21 @@ void rows_format_back_to_canonical_text() {
   TEST_ASSERT_EQUAL_STRING("", out);
 }
 
+// 4 行最长配置（合并行）必须能完整回显，status 的缓冲区按最大长度分配。
+void max_merged_rows_round_trip() {
+  const char* text =
+      "deepseek+openrouter@86399s,deepseek+openrouter@86399s,"
+      "deepseek+openrouter@86399s,deepseek+openrouter@86399s";
+  quota::RowConfig rows[quota::kMaxRows];
+  size_t count = quota::kMaxRows;
+  TEST_ASSERT_TRUE(quota::parseRows(text, strlen(text), rows, count));
+  TEST_ASSERT_EQUAL_UINT32(4, count);
+  char out[quota::kMaxFormattedRowsLength + 1] = {};
+  TEST_ASSERT_TRUE(quota::formatRows(rows, count, out, sizeof(out)));
+  TEST_ASSERT_EQUAL_STRING(text, out);
+  TEST_ASSERT_EQUAL_UINT32(quota::kMaxFormattedRowsLength, strlen(out));
+}
+
 // 行数不足 3 时整体居中，行距仍是 16px。
 void layouts_center_short_row_sets() {
   quota::RowSlotLayout layout[quota::kMaxRows];
@@ -219,8 +234,8 @@ void four_rows_parse_and_format() {
   TEST_ASSERT_FALSE(quota::parseRows(five, strlen(five), rows, count));
 }
 
-// Antigravity：只接受 7d；写 5h 是配置错误（上游只有每周额度）。
-void antigravity_accepts_only_seven_day() {
+// Antigravity 的 Gemini 池只有 7d；写 :5h 是配置错误（3p 池的 5h 另测）。
+void antigravity_gemini_rejects_five_hour() {
   quota::RowConfig rows[quota::kMaxRows];
   size_t count = 0;
   const char* text = "antigravity:7d,deepseek";
@@ -257,12 +272,58 @@ void badge_letters_follow_the_vendor() {
   TEST_ASSERT_EQUAL_STRING("A", quota::rowBadgeLetter(RowSource::kClaude));
   TEST_ASSERT_NULL(quota::rowBadgeLetter(RowSource::kDeepseek));
   TEST_ASSERT_NULL(quota::rowBadgeLetter(RowSource::kOpenrouter));
+  TEST_ASSERT_NULL(quota::rowBadgeLetter(RowSource::kDeepseekOpenrouter));
+}
+
+// Gemini 池继续用 G；Claude/GPT（3p）池改用 C，其他厂商不变。
+void window_badge_letter_uses_c_for_three_party() {
+  quota::RowConfig row{};
+  row.source = RowSource::kAntigravity;
+  row.window = WindowKind::kSevenDay;
+  TEST_ASSERT_EQUAL_STRING("G", quota::windowBadgeLetter(row));
+  row.window = WindowKind::kThreePartySevenDay;
+  TEST_ASSERT_EQUAL_STRING("C", quota::windowBadgeLetter(row));
+  row.window = WindowKind::kThreePartyFiveHour;
+  TEST_ASSERT_EQUAL_STRING("C", quota::windowBadgeLetter(row));
+
+  row.source = RowSource::kChatgpt;
+  row.window = WindowKind::kSevenDay;
+  TEST_ASSERT_EQUAL_STRING("O", quota::windowBadgeLetter(row));
+  row.source = RowSource::kClaude;
+  row.window = WindowKind::kFiveHour;
+  TEST_ASSERT_EQUAL_STRING("A", quota::windowBadgeLetter(row));
+  row.source = RowSource::kDeepseek;
+  TEST_ASSERT_NULL(quota::windowBadgeLetter(row));
+}
+
+// 只有 Antigravity 3p 使用无外框白色 C；Gemini 和其他来源仍走实心块。
+void window_badge_plain_only_for_antigravity_three_party() {
+  quota::RowConfig row{};
+  row.source = RowSource::kAntigravity;
+  row.window = WindowKind::kSevenDay;
+  TEST_ASSERT_FALSE(quota::windowBadgePlain(row));
+  row.window = WindowKind::kThreePartySevenDay;
+  TEST_ASSERT_TRUE(quota::windowBadgePlain(row));
+  row.window = WindowKind::kThreePartyFiveHour;
+  TEST_ASSERT_TRUE(quota::windowBadgePlain(row));
+
+  row.source = RowSource::kChatgpt;
+  row.window = WindowKind::kSevenDay;
+  TEST_ASSERT_FALSE(quota::windowBadgePlain(row));
+  row.source = RowSource::kClaude;
+  row.window = WindowKind::kFiveHour;
+  TEST_ASSERT_FALSE(quota::windowBadgePlain(row));
+  row.source = RowSource::kDeepseek;
+  row.window = WindowKind::kSevenDay;
+  TEST_ASSERT_FALSE(quota::windowBadgePlain(row));
 }
 
 // 只有窗口行带徽标；5h 能力单独判断，Antigravity 没有。
 void only_window_rows_have_badges_and_five_hour_is_chatgpt_claude_only() {
   TEST_ASSERT_TRUE(quota::isWindowSource(RowSource::kAntigravity));
   TEST_ASSERT_FALSE(quota::isWindowSource(RowSource::kDeepseek));
+  TEST_ASSERT_FALSE(quota::isWindowSource(RowSource::kDeepseekOpenrouter));
+  TEST_ASSERT_FALSE(quota::supportsFiveHour(RowSource::kDeepseekOpenrouter));
   TEST_ASSERT_TRUE(quota::supportsFiveHour(RowSource::kChatgpt));
   TEST_ASSERT_TRUE(quota::supportsFiveHour(RowSource::kClaude));
   TEST_ASSERT_FALSE(quota::supportsFiveHour(RowSource::kAntigravity));
@@ -272,12 +333,111 @@ void only_window_rows_have_badges_and_five_hour_is_chatgpt_claude_only() {
   }
 }
 
+// 用户 2026-12-20 确认的别名：gemini / agy 等价于 antigravity，回显写规范名。
+void aliases_map_to_antigravity_and_format_canonically() {
+  quota::RowConfig rows[quota::kMaxRows];
+  size_t count = 0;
+  const char* text = "gemini:7d,agy:3p-7d";
+  TEST_ASSERT_TRUE(quota::parseRows(text, strlen(text), rows, count));
+  TEST_ASSERT_EQUAL_UINT32(2, count);
+  TEST_ASSERT_TRUE(rows[0].source == RowSource::kAntigravity);
+  TEST_ASSERT_TRUE(rows[0].window == WindowKind::kSevenDay);
+  TEST_ASSERT_TRUE(rows[1].source == RowSource::kAntigravity);
+  TEST_ASSERT_TRUE(rows[1].window == WindowKind::kThreePartySevenDay);
+  char out[96];
+  TEST_ASSERT_TRUE(quota::formatRows(rows, count, out, sizeof(out)));
+  TEST_ASSERT_EQUAL_STRING("antigravity:7d@10m,antigravity:3p-7d@10m", out);
+  const char* bare = "gemini,agy";
+  TEST_ASSERT_TRUE(quota::parseRows(bare, strlen(bare), rows, count));
+  TEST_ASSERT_TRUE(rows[0].window == WindowKind::kSevenDay);
+  TEST_ASSERT_TRUE(rows[1].window == WindowKind::kSevenDay);
+}
+
+// Antigravity 的 3p（Claude/GPT）池支持 7d 和 5h；Gemini 池的 :5h 仍不接受。
+void antigravity_supports_three_party_windows() {
+  quota::RowConfig rows[quota::kMaxRows];
+  size_t count = 0;
+  const char* text = "antigravity:3p-7d,antigravity:3p-5h";
+  TEST_ASSERT_TRUE(quota::parseRows(text, strlen(text), rows, count));
+  TEST_ASSERT_EQUAL_UINT32(2, count);
+  TEST_ASSERT_TRUE(rows[0].window == WindowKind::kThreePartySevenDay);
+  TEST_ASSERT_TRUE(rows[1].window == WindowKind::kThreePartyFiveHour);
+  TEST_ASSERT_TRUE(quota::isThreePartyWindow(rows[0].window));
+  TEST_ASSERT_TRUE(quota::isSevenDayWindow(rows[0].window));
+  TEST_ASSERT_FALSE(quota::isSevenDayWindow(rows[1].window));
+  TEST_ASSERT_TRUE(quota::isThreePartyWindow(rows[1].window));
+  const char* bare = "antigravity";
+  TEST_ASSERT_TRUE(quota::parseRows(bare, strlen(bare), rows, count));
+  TEST_ASSERT_TRUE(rows[0].window == WindowKind::kSevenDay);
+  const char* invalid[] = {"antigravity:5h", "antigravity:3p", "antigravity:3p7d",
+                           "antigravity:3p-1d"};
+  for (const char* t : invalid) {
+    TEST_ASSERT_FALSE(quota::parseRows(t, strlen(t), rows, count));
+  }
+}
+
+// 合并余额行：只接受 deepseek+openrouter 这一种组合，可带 @interval，不能带窗口。
+void merged_balance_row_parses_and_formats() {
+  quota::RowConfig rows[quota::kMaxRows];
+  size_t count = 0;
+  const char* text = "deepseek+openrouter@30s";
+  TEST_ASSERT_TRUE(quota::parseRows(text, strlen(text), rows, count));
+  TEST_ASSERT_EQUAL_UINT32(1, count);
+  TEST_ASSERT_TRUE(rows[0].source == RowSource::kDeepseekOpenrouter);
+  TEST_ASSERT_FALSE(quota::isWindowSource(rows[0].source));
+  TEST_ASSERT_NULL(quota::rowBadgeLetter(rows[0].source));
+  TEST_ASSERT_EQUAL_UINT32(30, rows[0].intervalSeconds);
+  char out[96];
+  TEST_ASSERT_TRUE(quota::formatRows(rows, count, out, sizeof(out)));
+  TEST_ASSERT_EQUAL_STRING("deepseek+openrouter@30s", out);
+  const char* bare = "deepseek+openrouter";
+  TEST_ASSERT_TRUE(quota::parseRows(bare, strlen(bare), rows, count));
+  TEST_ASSERT_EQUAL_UINT32(quota::kBalanceRefreshSeconds, rows[0].intervalSeconds);
+  TEST_ASSERT_TRUE(quota::formatRows(rows, count, out, sizeof(out)));
+  TEST_ASSERT_EQUAL_STRING("deepseek+openrouter@50s", out);
+  const char* invalid[] = {"openrouter+deepseek", "deepseek+deepseek",
+                           "deepseek+openrouter+claude", "deepseek+openrouter:7d",
+                           "deepseek+openrouter@", "deepseek+openrouter@9s"};
+  for (const char* t : invalid) {
+    TEST_ASSERT_FALSE(quota::parseRows(t, strlen(t), rows, count));
+  }
+}
+
+// 设备侧合并行与单平台多账号冲突：任一平台 key 数 >1 时拒绝。
+void merged_balance_rejects_multi_key_accounts() {
+  quota::RowConfig rows[quota::kMaxRows];
+  size_t count = 0;
+  const char* merged = "deepseek+openrouter";
+  TEST_ASSERT_TRUE(quota::parseRows(merged, strlen(merged), rows, count));
+  TEST_ASSERT_FALSE(quota::mergedBalanceConflictsWithMultiKey(rows, count, 1, 1));
+  TEST_ASSERT_TRUE(quota::mergedBalanceConflictsWithMultiKey(rows, count, 2, 1));
+  TEST_ASSERT_TRUE(quota::mergedBalanceConflictsWithMultiKey(rows, count, 1, 2));
+  const char* separate = "deepseek,openrouter";
+  TEST_ASSERT_TRUE(quota::parseRows(separate, strlen(separate), rows, count));
+  TEST_ASSERT_FALSE(quota::mergedBalanceConflictsWithMultiKey(rows, count, 2, 2));
+}
+
+// 合并行同时启用 DeepSeek 与 OpenRouter，取两边最短的间隔。
+void merged_source_interval_covers_both_platforms() {
+  quota::RowConfig rows[quota::kMaxRows];
+  size_t count = 0;
+  const char* text = "deepseek+openrouter@20s,deepseek@2m";
+  TEST_ASSERT_TRUE(quota::parseRows(text, strlen(text), rows, count));
+  TEST_ASSERT_EQUAL_UINT32(20, quota::sourceIntervalSeconds(rows, count, RowSource::kDeepseek));
+  TEST_ASSERT_EQUAL_UINT32(20, quota::sourceIntervalSeconds(rows, count, RowSource::kOpenrouter));
+  const char* only = "deepseek+openrouter@30s";
+  TEST_ASSERT_TRUE(quota::parseRows(only, strlen(only), rows, count));
+  TEST_ASSERT_EQUAL_UINT32(30, quota::sourceIntervalSeconds(rows, count, RowSource::kDeepseek));
+  TEST_ASSERT_EQUAL_UINT32(30, quota::sourceIntervalSeconds(rows, count, RowSource::kOpenrouter));
+}
+
 int main() {
   UNITY_BEGIN();
   RUN_TEST(default_rows_parse_in_order);
   RUN_TEST(window_suffix_and_whitespace_are_accepted);
   RUN_TEST(malformed_rows_are_rejected_whole);
   RUN_TEST(rows_format_back_to_canonical_text);
+  RUN_TEST(max_merged_rows_round_trip);
   RUN_TEST(layouts_center_short_row_sets);
   RUN_TEST(layouts_keep_lines_clear_and_on_separate_pages);
   RUN_TEST(layout_check_rejects_unsafe_rows);
@@ -286,10 +446,17 @@ int main() {
   RUN_TEST(shared_source_uses_the_shortest_interval);
   RUN_TEST(rows_format_always_includes_the_interval);
   RUN_TEST(four_rows_parse_and_format);
-  RUN_TEST(antigravity_accepts_only_seven_day);
+  RUN_TEST(antigravity_gemini_rejects_five_hour);
   RUN_TEST(antigravity_rows_format_with_window_and_interval);
   RUN_TEST(badge_letters_follow_the_vendor);
+  RUN_TEST(window_badge_letter_uses_c_for_three_party);
+  RUN_TEST(window_badge_plain_only_for_antigravity_three_party);
   RUN_TEST(only_window_rows_have_badges_and_five_hour_is_chatgpt_claude_only);
+  RUN_TEST(aliases_map_to_antigravity_and_format_canonically);
+  RUN_TEST(antigravity_supports_three_party_windows);
+  RUN_TEST(merged_balance_row_parses_and_formats);
+  RUN_TEST(merged_balance_rejects_multi_key_accounts);
+  RUN_TEST(merged_source_interval_covers_both_platforms);
   return UNITY_END();
 }
 

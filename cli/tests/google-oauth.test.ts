@@ -29,15 +29,17 @@ function jwt(payload: JsonObject): string {
 // --provider 校验在解析串口之前：写错 provider 时应先看到参数错误。
 test("login rejects unknown providers before touching the serial port", async () => {
   await assert.rejects(
-    () => run(["login", "--provider", "gemini"]),
+    () => run(["login", "--provider", "openai"]),
     /--provider/,
   );
 });
 
-// Antigravity 只有每周额度：CLI 侧就必须拒绝 :5h，不能下发到设备再报错。
-test("antigravity rows accept only the weekly window", () => {
+// Antigravity 的 Gemini 池没有 5h：CLI 侧就必须拒绝 :5h，不能下发到设备再报错。
+// 3p（Claude/GPT）池支持 :3p-7d / :3p-5h。
+test("antigravity rows reject Gemini 5h and accept 3p windows", () => {
   assert.equal(parseRows("antigravity:7d,deepseek"), "antigravity:7d,deepseek");
   assert.equal(parseRows("antigravity,deepseek"), "antigravity,deepseek");
+  assert.equal(parseRows("antigravity:3p-7d,antigravity:3p-5h"), "antigravity:3p-7d,antigravity:3p-5h");
   assert.throws(() => parseRows("antigravity:5h"), CliError);
   // chatgpt / claude 的 5h 不受影响。
   assert.equal(parseRows("chatgpt:5h,claude:5h"), "chatgpt:5h,claude:5h");

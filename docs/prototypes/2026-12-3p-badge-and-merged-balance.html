@@ -1,0 +1,360 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Antigravity 3p 额度 / 合并余额行 — 已确认设计</title>
+<style>
+  :root { color-scheme: dark; }
+  body { margin: 0; padding: 26px 26px 36px; background: #14161a; color: #e6e8ee;
+         font: 14px/1.55 -apple-system, "Segoe UI", "PingFang SC", "Noto Sans CJK SC", sans-serif; }
+  h1 { font-size: 20px; margin: 0 0 4px; }
+  .sub { color: #9aa3b2; margin: 0 0 20px; max-width: 1050px; }
+  .grid { display: flex; flex-wrap: wrap; gap: 20px; align-items: flex-start; }
+  .card { background: #1c1f25; border: 1px solid #2b303a; border-radius: 12px; padding: 14px; }
+  .card h2 { font-size: 14px; margin: 0 0 2px; font-weight: 600; }
+  .cfg { font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; font-size: 12px;
+         color: #7fd1a8; background: #15181d; border: 1px solid #2b303a; border-radius: 6px;
+         padding: 5px 8px; margin: 6px 0 10px; word-break: break-all; }
+  .note { color: #9aa3b2; font-size: 12px; margin: 10px 0 0; max-width: 384px; }
+  .tag { display: inline-block; font-size: 11px; color: #9aa3b2; border: 1px solid #3a404c;
+         border-radius: 999px; padding: 1px 8px; margin-left: 6px; vertical-align: 2px; }
+  .oled { width: 384px; height: 192px; background: #05070a; border: 2px solid #2b303a;
+          border-radius: 8px; position: relative; overflow: hidden; flex: none; }
+  .oled::after { content: ""; position: absolute; inset: 0;
+                 background: repeating-linear-gradient(0deg, rgba(255,255,255,.035) 0 1px, transparent 1px 3px);
+                 pointer-events: none; }
+  /* 7x14 字格：3 倍后 21x42；6x12 字格：18x36；5x8：15x24 */
+  .ch { position: absolute; text-align: center;
+        font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+        color: #d8f3ff; font-weight: 400; }
+  .zh { position: absolute; font-family: "PingFang SC", "Noto Sans CJK SC", sans-serif;
+        color: #d8f3ff; text-align: center; }
+  .badge { position: absolute; overflow: hidden; }
+  .badge .ch { color: #05070a; }
+  .badge.plain { background: transparent; }
+  .badge.plain .ch { color: #d8f3ff; }
+  .badge.full { background: #d8f3ff; }
+  .tri { position: absolute; width: 0; height: 0; }
+  .zoom { position: relative; width: 384px; height: 192px; background: #05070a;
+          border: 2px solid #2b303a; border-radius: 8px; overflow: hidden; flex: none; }
+  .legend { margin-top: 26px; color: #9aa3b2; font-size: 12px; max-width: 1050px; }
+  .legend b { color: #e6e8ee; font-weight: 600; }
+  code { color: #e6e8ee; background: #23272f; padding: 1px 5px; border-radius: 4px; }
+  .rule { margin: 2px 0; }
+  .mini { color: #9aa3b2; font-size: 11px; margin-top: 6px; }
+  .ok { color: #7fd1a8; }
+  .warn { color: #e6c07b; }
+</style>
+</head>
+<body>
+<h1>Antigravity 3p 额度 / 合并余额行 — 已确认设计</h1>
+<p class="sub">OLED 按 128×64、3 倍放大绘制；文字与徽标位置对应固件里的像素坐标。这是已确认的设计稿，不是真机截图；实现与实机效果以固件和验收为准。
+  3p 指 Antigravity 的「Claude and GPT models」额度池（上游桶 <code>3p-weekly</code> / <code>3p-5h</code>）。</p>
+
+<div class="grid" id="grid"></div>
+
+<div class="legend">
+  <p><b>徽标（已确认）</b></p>
+  <p class="rule">· 现有 Gemini 行：整块反色，白底 + 黑色 G（9×12 实心块，字母镂空）。</p>
+  <p class="rule">· 新的 Claude/GPT（3p）行：同样大小的 C，但<b>不画底块/外框</b>，只保留白色 C。</p>
+  <p class="rule">· 两种徽标都只占 13px（9px 块 + 4px 间隔），重置时间、Δ、百分比的相对布局不变。</p>
+
+  <p><b>3p 额度行（已确认）</b></p>
+  <p class="rule">· 3p 沿用 <code>antigravity</code> 来源，窗口写成 <code>:3p-7d</code> / <code>:3p-5h</code>；<code>:7d</code> 仍是 Gemini。两个额度池互相独立，可同时上屏。</p>
+  <p class="rule">· 3p 未开始过的窗口（上游 <code>resetTime</code> 是 1970）：重置时间按未知处理，显示 <code>[5h] Δ-- 100%</code>，不显示 1970 倒计时。</p>
+  <p class="rule">· 3p 5h 被上游标 <code>disabled</code>（通常是 3p weekly 已用尽）时不画误导性的 100%，画占位符；3p weekly 仍照常显示。</p>
+  <p class="rule">· 3p weekly 用尽时复用 Gemini 行的「切到充值余额」规则（已确认）。</p>
+
+  <p><b>合并余额行（已确认）</b></p>
+  <p class="rule">· 行配置写 <code>deepseek+openrouter</code>（一个 <code>@间隔</code> 同时作用于两边）；显示时左边 <code>ds</code>、右边 <code>or</code>，各显示自己最近一次成功的余额，单 key 仍是两位小数。</p>
+  <p class="rule">· 不兼容单平台多账号：任一平台配置了 2 个及以上 key 时，合并配置会被拒绝（推荐），不把其余账号藏起来。</p>
+  <p class="rule">· 陈旧/异常只影响对应一侧：陈旧侧在标签后标 <code>*</code>；有异常侧时整行进入视图 2，显示该侧的 <code>ds</code> / <code>or</code>、过期时间和状态词。</p>
+
+  <p><b>自动开始窗口（已确认）</b></p>
+  <p class="rule">· 设备配置新增「CLI 服务器」选项；设备发现 rows 里已配置的 <b>7d</b> 窗口处于未开始状态时，向服务器发初始化命令；5h 不触发。</p>
+  <p class="rule">· 服务器在 Windows 上运行，内置 ChatGPT 的 Codex CLI 与 Antigravity 的 agy CLI 初始化；完成后返回成功/失败；设备随后重新抓取用量。</p>
+  <p class="rule">· 本轮 Claude 的自动初始化未实现；设备直接跳过 claude:7d，不发请求、不显示失败。服务器收到 claude 也只会返回 ok:false。</p>
+  <p class="rule">· 失败时只在触发那一行的第二屏显示固定中文「自动触发倒计时失败」；成功或抓到窗口已开始后清除；失败后自动重试。若该行来源本身随后出现登录失效/网络错误等，第二屏优先显示来源错误，自动开始失败仍保留在 status.auto_start。</p>
+
+  <p><b>别名</b></p>
+  <p class="rule">· <code>gemini</code>、<code>agy</code> 是 <code>antigravity</code> 的别名，可用于 <code>--rows</code> 和 <code>login --provider</code>；回显仍统一写规范名 <code>antigravity</code>。</p>
+
+  <p><b>配置示例（回显）</b></p>
+  <p class="rule"><code>rows = antigravity:7d@10m,antigravity:3p-7d@10m,chatgpt:7d@10m,deepseek+openrouter@50s</code></p>
+  <p class="rule"><code>rows = agy:7d@10m,antigravity:3p-5h@10m</code>（输入别名，回显规范名）</p>
+</div>
+
+<script>
+const W = 128, S = 3;
+
+// 7x14、6x12、5x8 三种字体的大致基线偏移（1x 像素）
+const FONT = {
+  large: { cw: 7, ascent: 11, height: 14, fontSize: 26, lineHeight: 14 },
+  label: { cw: 6, ascent: 9,  height: 12, fontSize: 22, lineHeight: 12 },
+  tiny:  { cw: 5, ascent: 6,  height: 8,  fontSize: 16, lineHeight: 8 },
+  zh:    { cw: 12, ascent: 11, height: 12, fontSize: 30, lineHeight: 12 },
+};
+
+const grid = document.getElementById('grid');
+
+function el(parent, cls, css) {
+  const d = document.createElement('div');
+  if (cls) d.className = cls;
+  if (css) d.style.cssText = css;
+  parent.appendChild(d);
+  return d;
+}
+
+// 在基线上画一串字符，每个字符占固定 3 倍字格宽。返回结束 x（1x 像素）。
+function drawStr(parent, x, baseline, text, font = FONT.large, color = '#d8f3ff') {
+  const f = font;
+  for (const c of text) {
+    const d = el(parent, 'ch',
+      `left:${x * S}px;top:${(baseline - f.ascent) * S}px;` +
+      `width:${f.cw * S}px;height:${f.height * S}px;line-height:${f.height * S}px;` +
+      `font-size:${f.fontSize}px;color:${color}`);
+    d.textContent = c;
+    x += f.cw;
+  }
+  return x;
+}
+
+function drawZh(parent, x, baseline, text) {
+  const f = FONT.zh;
+  for (const c of text) {
+    const d = el(parent, 'zh',
+      `left:${x * S}px;top:${(baseline - f.ascent) * S}px;` +
+      `width:${f.cw * S}px;height:${f.height * S}px;line-height:${f.height * S}px;` +
+      `font-size:${f.fontSize}px`);
+    d.textContent = c;
+    x += f.cw;
+  }
+  return x;
+}
+
+// 徽标：9×12 块，字母用 7×14 字体。mode = 'full'（白底黑字）或 'plain'（无外框白色字母）。
+function drawBadge(parent, x, baseline, letter, mode) {
+  const box = el(parent, `badge ${mode}`,
+    `left:${x * S}px;top:${(baseline - 11) * S}px;width:${9 * S}px;height:${12 * S}px;`);
+  const f = FONT.large;
+  const one = (cls, color) => {
+    const d = el(box, `ch ${cls}`,
+      `left:${1 * S}px;top:0;width:${7 * S}px;height:${14 * S}px;` +
+      `line-height:${14 * S}px;font-size:${f.fontSize}px;color:${color}`);
+    d.textContent = letter;
+  };
+  if (mode === 'plain') {
+    one('', '#d8f3ff');
+  } else {
+    one('', '#05070a');
+  }
+  return x + 13;
+}
+
+// 窗口行：徽标 + 重置倒计时 + Δ + 百分比（或耗尽形态的充值余额）。
+function windowRow(o, { y, badge, badgeMode = 'full', reset, percent, delta, amount }) {
+  let x = 0;
+  if (badge) x = drawBadge(o, x, y, badge, badgeMode);
+  x = drawStr(o, x, y, reset);
+  if (delta !== undefined) {
+    const dx = x + 4;
+    el(o, 'tri', `left:${dx * S}px;top:${(y - 7) * S}px;
+      border-left:${3 * S}px solid transparent;border-right:${3 * S}px solid transparent;
+      border-bottom:${7 * S}px solid #d8f3ff;`);
+    drawStr(o, dx + 9, y, delta);
+    drawStr(o, W - percent.length * 7, y, percent);
+    return;
+  }
+  // 充值余额形态：百分比紧跟重置时间，金额贴右
+  x = drawStr(o, x + 7, y, percent);
+  if (amount !== undefined) drawStr(o, W - amount.length * 7, y, amount);
+}
+
+// 窗口缺失 / 被 disabled：占位符，保留徽标和这一行的身份。
+function placeholderRow(o, { y, badge, badgeMode = 'full' }) {
+  let x = 0;
+  if (badge) x = drawBadge(o, x, y, badge, badgeMode);
+  drawStr(o, x, y, '[--]');
+  drawStr(o, W - 2 * 7, y, '--');
+}
+
+// 合并余额行：ds / or 短标签 + 各侧金额。默认 6×12 标签、7×14 金额；放不下时逐级缩小。
+function mergedLayout(sides) {
+  const fontPairs = [
+    { amount: FONT.large, label: FONT.label },
+    { amount: FONT.large, label: FONT.tiny },
+    { amount: FONT.label, label: FONT.label },
+    { amount: FONT.label, label: FONT.tiny },
+    { amount: FONT.tiny,  label: FONT.tiny },
+  ];
+  const sideGap = 4, labelGap = 3;
+  for (const pair of fontPairs) {
+    let total = sideGap;
+    let ok = true;
+    for (const s of sides) {
+      const labelW = s.label.length * pair.label.cw + (s.stale ? pair.label.cw : 0);
+      const amountW = s.amount.length * pair.amount.cw;
+      total += labelW + labelGap + amountW;
+      if (!Number.isFinite(total)) ok = false;
+    }
+    if (ok && total <= W) return { ...pair, sideGap, labelGap };
+  }
+  return { ...fontPairs[fontPairs.length - 1], sideGap, labelGap };
+}
+
+function mergedSideWidth(side, layout) {
+  return side.label.length * layout.label.cw + (side.stale ? layout.label.cw : 0) +
+         layout.labelGap + side.amount.length * layout.amount.cw;
+}
+
+function drawMergedSide(o, x, y, side, layout) {
+  const labelW = side.label.length * layout.label.cw;
+  drawStr(o, x, y, side.label, layout.label);
+  if (side.stale) drawStr(o, x + labelW, y, '*', layout.label);
+  x += labelW + (side.stale ? layout.label.cw : 0) + layout.labelGap;
+  drawStr(o, x, y, side.amount, layout.amount);
+}
+
+function mergedRow(o, y, sides) {
+  const layout = mergedLayout(sides);
+  const firstWidth = mergedSideWidth(sides[0], layout);
+  const secondWidth = mergedSideWidth(sides[1], layout);
+  let secondX = W - secondWidth + 1;
+  if (secondX < firstWidth + layout.sideGap) secondX = firstWidth + layout.sideGap;
+  drawMergedSide(o, 0, y, sides[0], layout);
+  drawMergedSide(o, secondX, y, sides[1], layout);
+}
+
+// 合并行的视图 2：异常侧标签 + 过期时间 + 状态词（这里按 ds 侧失败示意）。
+function mergedStatusRow(o, y, label, age, state, stale = false) {
+  let x = 0;
+  x = drawStr(o, x, y, label, FONT.label);
+  if (stale) x = drawStr(o, x, y, '*', FONT.label);
+  x = drawStr(o, x + 3, y, age, FONT.label);
+  const stateW = state.length * 12;
+  drawZh(o, W - stateW, y, state);
+}
+
+// 自动开始失败：第二屏只显示固定中文状态词（9 个汉字 = 108px；标签和过期时间按现有规则让位）。
+function autoStartFailureRow(o, y) {
+  const text = '自动触发倒计时失败';
+  drawZh(o, W - text.length * 12, y, text);
+}
+
+function card(title, tag, cfg, painter, note) {
+  const wrap = el(grid, 'card');
+  wrap.innerHTML = `<h2>${title}${tag ? `<span class="tag">${tag}</span>` : ''}</h2>
+    <div class="cfg">${cfg}</div>`;
+  const body = el(wrap, 'oled');
+  painter(body, wrap);
+  if (note) {
+    const p = el(wrap, 'note');
+    p.innerHTML = note;
+  }
+}
+
+card('四行屏幕：Gemini + Claude/GPT + ChatGPT + 合并余额', '4 行', 'rows = antigravity:7d,antigravity:3p-7d,chatgpt:7d,deepseek+openrouter',
+  (o) => {
+    windowRow(o, { y: 15, badge: 'G', reset: '[5d]', delta: '+1h', percent: '63%' });
+    windowRow(o, { y: 29, badge: 'C', badgeMode: 'plain', reset: '[6d]', delta: '-2h', percent: '41%' });
+    windowRow(o, { y: 43, badge: 'O', reset: '[3d]', delta: '-4h', percent: '40%' });
+    mergedRow(o, 57, [
+      { label: 'ds', amount: '123.45', stale: false },
+      { label: 'or', amount: '45.67', stale: false },
+    ]);
+  },
+  '4 行时基线 15/29/43/57。合并余额行占一行就同时显示两个平台的余额，省出的一行用来放 3p 额度。');
+
+card('徽标对照：全反色 G 与无外框 C', '徽标', 'Gemini 用整反色 G，Claude/GPT 用无外框白色 C',
+  (o) => {
+    drawBadge(o, 0, 20, 'G', 'full');
+    drawStr(o, 16, 20, 'Gemini 7d', FONT.label);
+    drawBadge(o, 0, 36, 'C', 'plain');
+    drawStr(o, 16, 36, 'Claude/GPT 7d', FONT.label);
+    drawBadge(o, 0, 52, 'C', 'plain');
+    drawStr(o, 16, 52, 'Claude/GPT 5h', FONT.label);
+  },
+  '左侧整块反色；右侧不画底块/外框，只画白色 C。两者使用相同字号和徽标位。');
+
+card('3p 额度行的状态', '3p', 'rows = antigravity:3p-7d,antigravity:3p-5h',
+  (o) => {
+    windowRow(o, { y: 15, badge: 'C', badgeMode: 'plain', reset: '[6d]', delta: '-2h', percent: '41%' });
+    windowRow(o, { y: 29, badge: 'C', badgeMode: 'plain', reset: '[3h]', delta: '+12m', percent: '68%' });
+    windowRow(o, { y: 43, badge: 'C', badgeMode: 'plain', reset: '[5h]', delta: '--', percent: '100%' });
+    placeholderRow(o, { y: 57, badge: 'C', badgeMode: 'plain' });
+  },
+  '从上到下：weekly 正常、5h 正常、5h 还没开始（上游 resetTime 为 1970，按未知倒计时显示）、5h 被 disabled / 缺失（占位）。');
+
+card('3p weekly 用尽：复用 Gemini 的充值余额切换', '切换态', 'rows = antigravity:3p-7d',
+  (o) => {
+    windowRow(o, { y: 36, badge: 'C', badgeMode: 'plain', reset: '[5d]', percent: '0%', amount: '12.34' });
+  },
+  '若复用现有规则：3p weekly 剩余 0% 时右侧显示充值余额（credits ÷100，两位小数），不画 Δ；拿不到余额显示 --。');
+
+card('自动开始窗口：CLI 服务器失败时的第二屏', '新状态', 'rows = antigravity:7d,antigravity:3p-7d；3p-7d 需要初始化但 CLI 服务器未成功',
+  (o) => {
+    windowRow(o, { y: 28, badge: 'G', reset: '[5d]', delta: '+1h', percent: '63%' });
+    autoStartFailureRow(o, 44);
+  },
+  '只对 rows 里配置的 7d 窗口触发。失败信息只在触发那一行的第二屏显示，固定为「自动触发倒计时失败」，不闪烁。9 个汉字占 108px，平台名通常放不下；过期时间按现有规则，放得下时仍显示。失败的是哪一行由行位置标识。');
+
+card('合并余额行：正常与陈旧', '合并行', 'rows = chatgpt:7d,deepseek+openrouter',
+  (o) => {
+    windowRow(o, { y: 28, badge: 'O', reset: '[3d]', delta: '-4h', percent: '40%' });
+    mergedRow(o, 44, [
+      { label: 'ds', amount: '123.45', stale: false },
+      { label: 'or', amount: '45.67', stale: false },
+    ]);
+  },
+  '单行左右两端分别显示 <code>ds 123.45</code> 与 <code>or 45.67</code>，中间 space-between；or 组再右偏 1px。标签 6×12、金额 7×14、各侧两位小数。ds/or 是固定短名，来自 DeepSeek / OpenRouter。');
+
+card('合并余额行：一侧陈旧 / 一侧缺失', '异常', '同一配置，OpenRouter 或 DeepSeek 状态不同',
+  (o) => {
+    mergedRow(o, 20, [
+      { label: 'ds', amount: '123.45', stale: true },
+      { label: 'or', amount: '45.67', stale: false },
+    ]);
+    mergedRow(o, 36, [
+      { label: 'ds', amount: '--', stale: false },
+      { label: 'or', amount: '45.67', stale: false },
+    ]);
+    mergedRow(o, 52, [
+      { label: 'ds', amount: '123.45', stale: false },
+      { label: 'or', amount: '--', stale: false },
+    ]);
+  },
+  '陈旧侧在标签后标 <code>*</code>（对应现有余额行的标星口径）；没取到余额的一侧显示 <code>--</code>，不编造 0.00。');
+
+card('合并余额行：一侧失败时的视图 2', '视图 2', '同一配置，DeepSeek 请求超时',
+  (o) => {
+    windowRow(o, { y: 28, badge: 'O', reset: '[3d]', delta: '-4h', percent: '40%' });
+    mergedStatusRow(o, 44, 'ds', '<50s', '请求超时');
+  },
+  '数据视图保留在视图 1；有异常侧时整行每 2 秒切到视图 2，显示该侧的短名、过期时间和状态词（两边都异常取先出现者）。');
+
+card('合并余额行：金额更长时', '缩放', 'rows = deepseek+openrouter',
+  (o) => {
+    mergedRow(o, 36, [
+      { label: 'ds', amount: '1234.56', stale: false },
+      { label: 'or', amount: '7890.12', stale: false },
+    ]);
+  },
+  '金额字体从 7×14 逐级缩到 6×12 / 5×8，标签也可缩到 5×8；优先保留两侧金额和 ds/or 短名，不把一边挤掉。');
+
+card('徽标放大', '尺寸', 'G / C：字母 7×14；G 为整反色，C 为无外框白色字母',
+  (o, wrap) => {
+    wrap.removeChild(o);
+    const z = el(wrap, 'zoom');
+    const full = el(z, 'badge full', 'left:52px;top:54px;width:108px;height:144px;');
+    const fch = el(full, 'ch', 'left:12px;top:0;width:84px;height:168px;line-height:168px;font-size:104px;color:#05070a;');
+    fch.textContent = 'G';
+    const plain = el(z, 'badge plain', 'left:212px;top:54px;width:108px;height:144px;');
+    const pletter = el(plain, 'ch', 'left:12px;top:0;width:84px;height:168px;line-height:168px;font-size:104px;');
+    pletter.textContent = 'C';
+    const p = el(z, 'note', 'position:absolute;left:14px;top:12px;max-width:350px;color:#9aa3b2');
+    p.innerHTML = '左：现有 Gemini 徽标（整块反色 G）。右：新的 Claude/GPT 徽标（无外框白色 C）。';
+  },
+  '两种徽标共用同一块 9×12 区域；语义上 Gemini 池用整反色 G，3p 池用无外框 C，其他厂商（O / A）保持现状。');
+</script>
+</body>
+</html>
