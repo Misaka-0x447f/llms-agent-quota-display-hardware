@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Extract the Chinese glyphs used by the firmware from U8g2's WQY12 font."""
+"""Extract the UI glyphs (CJK + full-width punctuation) used by the firmware."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ GLYPH_WIDTH = 12
 GLYPH_HEIGHT = 12
 GLYPH_BASELINE = 11
 STRING_LITERAL = re.compile(r'"(?:\\.|[^"\\])*"', re.DOTALL)
-CJK = re.compile(r"[\u3400-\u9fff]")
+UI_CHAR = re.compile(r"[\u3001\u3002\u3400-\u9fff\uff01\uff08\uff09\uff0c\uff1a\uff1b\uff1f]")
 
 
 class FontError(RuntimeError):
@@ -158,12 +158,12 @@ def load_font_data(source: Path) -> bytes:
         raise FontError(f"无法解析 {FONT_SYMBOL}：{error}") from error
 
 
-def collect_chinese_characters(source_files: list[Path]) -> list[str]:
+def collect_ui_characters(source_files: list[Path]) -> list[str]:
     characters: set[str] = set()
     for source in source_files:
         text = source.read_text(encoding="utf-8")
         for literal in STRING_LITERAL.findall(text):
-            characters.update(CJK.findall(literal))
+            characters.update(UI_CHAR.findall(literal))
     return sorted(characters, key=ord)
 
 
@@ -219,15 +219,15 @@ inline const uint8_t* find(uint16_t codepoint) {{
 
 
 def sync(firmware_dir: Path, check: bool) -> tuple[int, int]:
-    # 界面文案里出现的中文字形从这些源文件收集；新增含中文的源文件时要加进来，
-    # 否则字形缺失，屏幕上会画出空白。
+    # 界面文案里出现的汉字和常用全角标点从这些源文件收集；新增含界面文字的
+    # 源文件时要加进来，否则字形缺失，屏幕上会画出空白/占位。
     source_files = [
         firmware_dir / "src" / "main.cpp",
         firmware_dir / "src" / "row_view.h",
     ]
-    characters = collect_chinese_characters(source_files)
+    characters = collect_ui_characters(source_files)
     if not characters:
-        raise FontError("固件源码中没有找到中文字符串")
+        raise FontError("固件源码中没有找到界面字形")
 
     font_source = find_u8g2_fonts_source(firmware_dir)
     font = U8g2Font(load_font_data(font_source))
@@ -257,7 +257,7 @@ def main() -> int:
         print(f"字形同步失败：{error}", file=sys.stderr)
         return 1
     action = "已校验" if args.check else "已同步"
-    print(f"{action} {count} 个中文字形（位图 {bitmap_bytes} B）")
+    print(f"{action} {count} 个界面字形（位图 {bitmap_bytes} B）")
     return 0
 
 

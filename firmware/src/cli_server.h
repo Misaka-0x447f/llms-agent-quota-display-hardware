@@ -281,13 +281,16 @@ inline bool parseHttpResponseHead(const char* data, size_t length, HttpResponseH
   return true;
 }
 
-// /warmup 的响应：{"ok":true} 或 {"ok":false,"error":"..."}。
-// 返回 false 表示响应格式本身无法解读；ok=false 且返回 true 是服务器明确报失败。
-// 带 length 的版本按声明的正文范围解析，拒绝其中的原始 NUL：不能把带非法尾部的
-// 短 JSON 当成完整成功。json 必须在 json[length] 处有 NUL 终止符。
+// /warmup 的响应：{"ok":true} 或
+// {"ok":false,"error":"...","detail":"..."}。error 是短失败类别；detail 是脱敏后的
+// 诊断明细，可选，设备优先显示它。返回 false 表示响应格式本身无法解读；ok=false
+// 且返回 true 是服务器明确报失败。带 length 的版本按声明的正文范围解析，拒绝其中
+// 的原始 NUL：不能把带非法尾部的短 JSON 当成完整成功。json 必须在 json[length]
+// 处有 NUL 终止符。
 inline bool parseWarmupResponse(const char* json, size_t length, bool& ok, char* error,
-                                size_t size) {
+                                size_t size, char* detail, size_t detailSize) {
   if (error != nullptr && size > 0) error[0] = '\0';
+  if (detail != nullptr && detailSize > 0) detail[0] = '\0';
   if (json == nullptr) return false;
   // JSON 的字符串内不能有未转义的 C0 控制字节；字符串外只允许 SP/HTAB/CR/LF。
   // cJSON 会把很多 <=0x20 的字节当空白，不能只靠它做这道边界。
@@ -339,13 +342,31 @@ inline bool parseWarmupResponse(const char* json, size_t length, bool& ok, char*
       std::snprintf(error, size, "%s", "初始化失败");
     }
   }
+  if (!ok && detail != nullptr && detailSize > 0) {
+    const cJSON* diagnostic = cJSON_GetObjectItemCaseSensitive(root, "detail");
+    if (cJSON_IsString(diagnostic) && diagnostic->valuestring != nullptr) {
+      std::snprintf(detail, detailSize, "%s", diagnostic->valuestring);
+    }
+  }
   cJSON_Delete(root);
   return true;
+}
+
+// 兼容旧的 5 参数调用；不需要 detail 时 detail 传 nullptr/0 即可。
+inline bool parseWarmupResponse(const char* json, size_t length, bool& ok, char* error,
+                                size_t size) {
+  return parseWarmupResponse(json, length, ok, error, size, nullptr, 0);
 }
 
 // 兼容以 NUL 终止的调用；内部走同一套长度解析。
 inline bool parseWarmupResponse(const char* json, bool& ok, char* error, size_t size) {
   return parseWarmupResponse(json, json == nullptr ? 0 : std::strlen(json), ok, error, size);
+}
+
+inline bool parseWarmupResponse(const char* json, bool& ok, char* error, size_t size,
+                                char* detail, size_t detailSize) {
+  return parseWarmupResponse(json, json == nullptr ? 0 : std::strlen(json), ok, error, size,
+                             detail, detailSize);
 }
 
 }  // namespace cli_server

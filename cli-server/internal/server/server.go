@@ -175,8 +175,9 @@ func decodeWarmupRequest(body io.Reader) (warmupRequest, error) {
 }
 
 type statusResponse struct {
-	OK    bool   `json:"ok"`
-	Error string `json:"error,omitempty"`
+	OK     bool   `json:"ok"`
+	Error  string `json:"error,omitempty"`
+	Detail string `json:"detail,omitempty"`
 }
 
 type healthResponse struct {
@@ -281,7 +282,8 @@ func (s *Server) handleWarmup(w http.ResponseWriter, r *http.Request) {
 	// still finishes (up to command_timeout_seconds) and the window still
 	// starts. A server shutdown cancels it through rootCtx.
 	if err := s.warmer.Warm(s.rootCtx, target); err != nil {
-		writeJSON(w, http.StatusOK, statusResponse{OK: false, Error: errorText(err)})
+		public, detail := errorFields(err)
+		writeJSON(w, http.StatusOK, statusResponse{OK: false, Error: public, Detail: detail})
 		return
 	}
 	writeJSON(w, http.StatusOK, statusResponse{OK: true})
@@ -300,19 +302,40 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func errorText(err error) string {
+const maxErrorDetailRunes = 500
+
+// sanitizeErrorDetail returns a bounded, sanitized diagnostic. The bound
+// includes the ellipsis, so the HTTP detail is at most maxErrorDetailRunes.
+func sanitizeErrorDetail(s string) string {
+	s = logging.Sanitize(s, 0)
+	runes := []rune(s)
+	if len(runes) > maxErrorDetailRunes {
+		s = string(runes[:maxErrorDetailRunes-3]) + "..."
+	}
+	return s
+}
+
+// errorFields splits a warm-up failure into the short public category that
+// existing callers use and a bounded, sanitized diagnostic. The diagnostic is
+// allowed to include internal error text and CLI output; the server is LAN-only
+// and logging.Sanitize redacts credential shapes and strips control sequences.
+func errorFields(err error) (public string, detail string) {
 	if err == nil {
-		return ""
+		return "", ""
 	}
 	var failure *warmup.Failure
 	if errors.As(err, &failure) {
-		if text := logging.Sanitize(failure.PublicMessage(), 500); text != "" {
-			return text
+		public = logging.Sanitize(failure.PublicMessage(), 500)
+		if public == "" {
+			public = "warmup failed"
 		}
+		detail = sanitizeErrorDetail(failure.Error())
+		if detail == "" {
+			detail = public
+		}
+		return public, detail
 	}
-	// Unknown/internal errors are not exposed to the LAN caller; details are
-	// only in the server log.
-	return "warmup failed"
+	return "warmup failed", sanitizeErrorDetail(err.Error())
 }
 
 func writeJSON(w http.ResponseWriter, status int, value any) {

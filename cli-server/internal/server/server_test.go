@@ -140,12 +140,15 @@ func TestWarmupCommandFailureIs200WithOKFalse(t *testing.T) {
 	if resp.Error != "warmup failed" {
 		t.Errorf("error = %q, want generic public error", resp.Error)
 	}
+	if resp.Detail != "internal command failure" {
+		t.Errorf("detail = %q, want internal error text", resp.Detail)
+	}
 	if calls := warmer.callList(); len(calls) != 1 {
 		t.Errorf("warmer calls = %v", calls)
 	}
 }
 
-func TestWarmupEnginePublicFailureDoesNotExposePaths(t *testing.T) {
+func TestWarmupFailureKeepsPublicShortAndDetailCarriesContext(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("fake CLI tests use POSIX shell scripts; run them on Linux/macOS")
 	}
@@ -164,7 +167,10 @@ func TestWarmupEnginePublicFailureDoesNotExposePaths(t *testing.T) {
 		t.Errorf("error = %q", resp.Error)
 	}
 	if strings.Contains(resp.Error, "secret") || strings.Contains(resp.Error, dir) {
-		t.Errorf("response exposed private output/path: %q", resp.Error)
+		t.Errorf("public error exposed private output/path: %q", resp.Error)
+	}
+	if !strings.Contains(resp.Detail, "stderr: secret") {
+		t.Errorf("detail = %q, want sanitized subprocess output", resp.Detail)
 	}
 
 	startScript := filepath.Join(dir, "codex-start")
@@ -179,7 +185,10 @@ func TestWarmupEnginePublicFailureDoesNotExposePaths(t *testing.T) {
 		t.Errorf("start error = %q", resp.Error)
 	}
 	if strings.Contains(resp.Error, startScript) || strings.Contains(resp.Error, dir) {
-		t.Errorf("start response exposed path: %q", resp.Error)
+		t.Errorf("start public error exposed path: %q", resp.Error)
+	}
+	if !strings.Contains(resp.Detail, startScript) {
+		t.Errorf("start detail = %q, want executable path", resp.Detail)
 	}
 
 	agyStart := filepath.Join(dir, "agy-start")
@@ -194,7 +203,10 @@ func TestWarmupEnginePublicFailureDoesNotExposePaths(t *testing.T) {
 		t.Errorf("agy models start error = %q", resp.Error)
 	}
 	if strings.Contains(resp.Error, agyStart) || strings.Contains(resp.Error, dir) {
-		t.Errorf("agy models start response exposed path: %q", resp.Error)
+		t.Errorf("agy models start public error exposed path: %q", resp.Error)
+	}
+	if !strings.Contains(resp.Detail, agyStart) {
+		t.Errorf("agy models start detail = %q, want executable path", resp.Detail)
 	}
 }
 
@@ -204,15 +216,86 @@ func TestWarmupErrorIsRedacted(t *testing.T) {
 	})
 	rec := doRequest(srv, http.MethodPost, "/warmup", `{"target":"chatgpt","window":"7d"}`, testRemote)
 	resp := decodeStatus(t, rec)
-	if strings.Contains(resp.Error, "sk-1234567890abcdef") ||
-		strings.Contains(resp.Error, "stderr line") {
-		t.Fatalf("response leaked arbitrary error text: %q", resp.Error)
+	if resp.Error != "warmup failed" {
+		t.Errorf("error = %q, want generic public error", resp.Error)
+	}
+	if strings.Contains(resp.Detail, "sk-1234567890abcdef") {
+		t.Fatalf("detail leaked a token: %q", resp.Detail)
+	}
+	if !strings.Contains(resp.Detail, "stderr line") ||
+		!strings.Contains(resp.Detail, "<redacted>") {
+		t.Errorf("detail = %q, want sanitized prefix and redaction marker", resp.Detail)
+	}
+	if resp.OK {
+		t.Fatal("ok = true, want false")
+	}
+}
+
+func TestWarmupErrorRedactsNamespacedKeyAndEscapeBoundary(t *testing.T) {
+	cases := []struct {
+		name  string
+		value string
+	}{
+		{"namespaced-key", "OPENAI_API_KEY=\n1234567890abcdef"},
+		{"namespaced-authorization", "HTTP_AUTHORIZATION: Basic YWJj\nZGVmZ2hpamtsbW5vcA=="},
+		{"quoted-authorization", `"Authorization": "Basic YWJj\nZGVmZ2hpamtsbW5vcA=="`},
+		{"escape-boundary", "foo\x1b[31msk-1234567890abcdef"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, _ := newTestServer(t, func(context.Context, string) error {
+				return errors.New(tc.value)
+			})
+			rec := doRequest(srv, http.MethodPost, "/warmup", `{"target":"chatgpt","window":"7d"}`, testRemote)
+			resp := decodeStatus(t, rec)
+			if strings.Contains(resp.Detail, "1234567890abcdef") ||
+				strings.Contains(resp.Detail, "YWJj") ||
+				strings.Contains(resp.Detail, "ZGVmZ2hpamtsbW5vcA==") {
+				t.Fatalf("detail leaked %s: %q", tc.name, resp.Detail)
+			}
+		})
+	}
+}
+
+func TestWarmupErrorRedactsWhitespaceSplitToken(t *testing.T) {
+	srv, _ := newTestServer(t, func(context.Context, string) error {
+		return errors.New("prefix sk-\n1234567890abcdef suffix")
+	})
+	rec := doRequest(srv, http.MethodPost, "/warmup", `{"target":"chatgpt","window":"7d"}`, testRemote)
+	resp := decodeStatus(t, rec)
+	if strings.Contains(resp.Detail, "1234567890abcdef") {
+		t.Fatalf("detail leaked a whitespace-split token: %q", resp.Detail)
+	}
+	if !strings.Contains(resp.Detail, "<redacted>") {
+		t.Errorf("detail = %q, want redaction marker", resp.Detail)
+	}
+}
+
+func TestWarmupErrorRedactsANSISplitToken(t *testing.T) {
+	srv, _ := newTestServer(t, func(context.Context, string) error {
+		return errors.New("prefix sk-\x1b[31m1234567890abcdef\x1b[0m suffix")
+	})
+	rec := doRequest(srv, http.MethodPost, "/warmup", `{"target":"chatgpt","window":"7d"}`, testRemote)
+	resp := decodeStatus(t, rec)
+	if strings.Contains(resp.Detail, "1234567890abcdef") {
+		t.Fatalf("detail leaked an ANSI-split token: %q", resp.Detail)
 	}
 	if resp.Error != "warmup failed" {
 		t.Errorf("error = %q, want generic public error", resp.Error)
 	}
-	if resp.OK {
-		t.Fatal("ok = true, want false")
+}
+
+func TestWarmupDetailIsBounded(t *testing.T) {
+	srv, _ := newTestServer(t, func(context.Context, string) error {
+		return errors.New(strings.Repeat("x", 600))
+	})
+	rec := doRequest(srv, http.MethodPost, "/warmup", `{"target":"chatgpt","window":"7d"}`, testRemote)
+	resp := decodeStatus(t, rec)
+	if resp.Error != "warmup failed" {
+		t.Errorf("error = %q, want generic public error", resp.Error)
+	}
+	if got := []rune(resp.Detail); len(got) > 500 || !strings.HasSuffix(resp.Detail, "...") {
+		t.Errorf("detail length = %d, want <=500 with ellipsis: %q", len(got), resp.Detail)
 	}
 }
 

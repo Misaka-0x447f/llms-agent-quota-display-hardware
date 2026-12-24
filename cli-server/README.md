@@ -174,6 +174,14 @@ HTTP 超时：`ReadHeaderTimeout` 为 10 秒（只约束读取请求头，不约
 - `target` 只接受上表三个值，大小写敏感。`claude` 返回 `{"ok":false,"error":"target \"claude\" is not supported by this release"}`；
   其他未知值返回 400 + ok:false。
 - `window` 只接受 `"7d"`；字段省略时按 `"7d"` 处理，显式 `""`、`null`、`"5h"` 或其他类型都返回 400 + ok:false。
+- 命令失败时，`error` 保持短类别（例如 `codex warmup failed (exit 1)` 或
+  `warmup failed`），`detail` 给出脱敏后的内部错误原因、CLI stdout/stderr 尾部摘要；
+  设备优先显示 `detail`。两路输出摘要合计最多 300 个 Unicode 字符，`detail` 总长最多
+  500 个 Unicode 字符；日志和响应共用 `logging.Sanitize` 的脱敏/控制字符清理。如果
+  stdout/stderr 中出现 Authorization/Bearer/sk-/JWT/Google/GitHub/API-key/password
+  等敏感标记（包括被空格/换行/制表符切分的情况），从最早触发处到末尾整体替换为
+  `<redacted>`；尾部缓冲的截断点落在行中时会丢弃不完整首行，若保留文本中出现
+  凭据标记则整段摘要不返回。
 - 请求体必须是单个 JSON 对象，不允许重复字段（同一个 `target`/`window` 出现两次会被拒绝）、未知字段、尾随数据或错误类型。
 - 必须带 `Content-Type: application/json`（允许 `; charset=utf-8`）；否则返回 415。带 `Origin` 头的浏览器请求返回 403（设备不发送 `Origin`）。这是对无鉴权接口的浏览器跨源误触发硬化，不替代局域网使用边界。
 
@@ -182,7 +190,7 @@ HTTP 超时：`ReadHeaderTimeout` 为 10 秒（只约束读取请求头，不约
 | 情况 | 状态码 | body |
 | --- | --- | --- |
 | 命令成功（子进程退出码 0） | 200 | `{"ok":true}` |
-| 命令失败、找不到 CLI/模型、工作目录不可用、超时 | 200 | `{"ok":false,"error":"..."}` |
+| 命令失败、找不到 CLI/模型、工作目录不可用、超时 | 200 | `{"ok":false,"error":"...","detail":"..."}`；`detail` 是脱敏、限长的诊断明细 |
 | 同一 target 正在执行 | 200 | `{"ok":false,"error":"target <target> is already running"}` |
 | `claude`（本轮未实现） | 200 | `{"ok":false,"error":"target \"claude\" is not supported by this release"}` |
 | JSON 格式错误、未知字段、尾随数据、未知 target、非法 window | 400 | `{"ok":false,"error":"..."}` |
@@ -360,11 +368,16 @@ cmd.exe /d /e:on /v:off /s /c "<已转义的命令行>"
   ```
 
 - 记录：启动/停止、配置路径和警告、HTTP 监听失败、监听地址、托盘就绪、每个 warmup 的 target、结果、退出码、使用的模型和耗时、
-  结构化失败原因（目标、退出码/超时/启动失败原因；耗时在 duration 字段，HTTP 响应不含耗时，不记录子进程 stdout/stderr 原文）、被拒绝的请求（不记录请求体）、
+  结构化失败原因（目标、退出码/超时/启动失败原因、脱敏后的子进程 stdout/stderr 尾部摘要；耗时在 duration 字段，HTTP 响应不含耗时）、被拒绝的请求（不记录请求体）、
   单实例锁失败、自安装/启动项失败、剪贴板/打开文件失败、标准库 `log`（包括 systray 内部错误）。
 - `exit_code` 是子进程退出码；预检失败和启动失败记为 -1；超时/取消被杀时记录平台终止码（Unix 通常 -1，Windows 通常是 1），
   具体以同一条日志里的 `error` 为准。
-- `/warmup` 只回传引擎的公开结构化失败（退出码/超时/启动/取消/等待/`agy models` 失败，固定类别 + 受控目标/退出码，不包含系统错误路径）；其他内部错误统一为 `warmup failed`，详情只在日志。子进程 stderr 直接丢弃，不进入响应/日志；Codex 模型缓存也会先 stat/限长（1 MiB）再读取。
+- `/warmup` 的 `error` 仍只回传短的结构化失败类别（退出码/超时/启动/取消/等待/
+  `agy models` 失败，固定类别 + 受控目标/退出码）；其他内部错误在 `error` 中统一为
+  `warmup failed`。新的 `detail` 字段回传内部错误详情和 Codex/agy 的 stdout/stderr
+  尾部摘要（两路合计最多 300 个 Unicode 字符），经过 `logging.Sanitize`（先去掉
+  ANSI/控制字符再按凭据形状脱敏、折叠空白）并限长到 500 个 Unicode 字符；完整
+  子进程输出仍不写进日志/响应。Codex 模型缓存仍先 stat/限长（1 MiB）再读取。
 - 轮转：单文件超过 1 MiB 时轮转，保留 3 个历史文件（`server.log.1`…`server.log.3`），正常时总量有上限。
   如果 Windows 上日志文件被其他程序/杀毒软件占用导致改名失败，会进入 30 秒退避并继续写当前日志（不额外持锁写告警，避免递归），
   这期间的当前日志可能暂时超过 1 MiB；不保证占用期间的严格上限。归档文件的删除/移动失败
@@ -373,9 +386,14 @@ cmd.exe /d /e:on /v:off /s /c "<已转义的命令行>"
   后续写入每 5 秒尝试重新创建目录并打开文件；恢复后继续落盘。
 - 脱敏（尽力而为）：`Authorization: Bearer ...`、裸 Bearer token、`sk-...`/`sk-ant-...`/`sk-proj-...`、
   JWT 形状、Google `AIza...`、GitHub token，以及 `token`/`access_token`/`refresh_token`/`api_key`/`password`/
-  `secret`/`cookie` 等键值；换行折叠成一行。**不要依赖它作为唯一保护**，不要把日志发给不受信任的人；
-  程序本身不读取登录凭据。
-- 只记录结构化失败原因，不记录成功时的子进程完整输出，也不把子进程 stdout/stderr 原文写进 HTTP 响应或默认日志；避免把任意对话内容/凭据格式输出暴露给调用方。
+  `secret`/`cookie` 等键值；换行折叠成一行。扫描时还会移除空白以发现被空格/换行/制表符切分的
+  凭据，一旦发现敏感标记，从该位置到末尾整体替换为 `<redacted>`（因此后续普通文字也会
+  被遮盖）；尾部缓冲的截断点落在行中时会丢弃不完整首行，若保留文本中出现凭据标记则
+  整段摘要不返回。**不要依赖它作为唯一保护**，不要把日志发给
+  不受信任的人；程序本身不读取登录凭据。
+- 失败时会记录并在 `detail` 中返回脱敏、限长的子进程 stdout/stderr 尾部摘要；成功时的
+  完整子进程输出不记录、不回传。`detail` 可能包含本机路径和 CLI 错误文本，接口只在
+  局域网使用，不要把端口暴露到公网。
 
 ## 开发模式（Linux / macOS）
 
@@ -435,7 +453,7 @@ GOOS=windows GOARCH=amd64 CGO_ENABLED=0 ../.tools/go/bin/go build \
 - `go test ./...`：`config`、`logging`、`netaddr`、`selection`、`server`、`warmup` 全部 ok；根包没有测试文件。
 - `go test -race ./...`：全部 ok。
 - `go vet ./...`（Linux 与 GOOS=windows）：无输出。
-- Windows exe：`dist/quota-cli-server.exe`，9,905,664 字节，`PE32+ executable for MS Windows 6.01 (GUI), x86-64`。
+- Windows exe：`dist/quota-cli-server.exe`，11,218,944 字节，`PE32+ executable for MS Windows 10.00 (GUI), x86-64`。
 - 单元测试全部使用假 CLI 脚本（shell）；没有调用真实 Codex/agy，也没有访问真实模型服务。
 - 依赖 POSIX shell 的假 CLI 执行用例和个别 POSIX 路径用例，在原生 Windows 上运行 `go test` 时会跳过（skip），
   在 Linux/macOS 上执行。Windows 的功能验证走下面的实机清单。

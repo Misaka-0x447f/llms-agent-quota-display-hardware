@@ -219,7 +219,7 @@ func TestWarmCodexFailureIsStructuredAndLogged(t *testing.T) {
 	}
 	script := writeExecutable(t, dir, "codex", `#!/bin/sh
 echo "Authorization: Bearer sk-1234567890abcdef" >&2
-echo "codex exec failed: refusal" >&2
+echo "codex exec failed: refusal"
 exit 7
 `)
 	cfg := config.Default()
@@ -231,6 +231,11 @@ exit 7
 	}
 	if !strings.Contains(warmErr.Error(), "exit 7") {
 		t.Errorf("error = %q, want exit 7", warmErr)
+	}
+	if !strings.Contains(warmErr.Error(), "stderr:") ||
+		!strings.Contains(warmErr.Error(), "refusal") ||
+		!strings.Contains(warmErr.Error(), "<redacted>") {
+		t.Errorf("error missing sanitized stderr detail: %q", warmErr)
 	}
 	if strings.Contains(warmErr.Error(), "sk-1234567890abcdef") {
 		t.Errorf("error leaked a token: %q", warmErr)
@@ -248,8 +253,11 @@ exit 7
 			t.Errorf("log missing %q:\n%s", want, text)
 		}
 	}
-	if strings.Contains(text, "refusal") || strings.Contains(text, "sk-1234567890abcdef") {
-		t.Errorf("log leaked arbitrary subprocess output:\n%s", text)
+	if !strings.Contains(text, "refusal") {
+		t.Errorf("log missing sanitized subprocess detail:\n%s", text)
+	}
+	if strings.Contains(text, "sk-1234567890abcdef") {
+		t.Errorf("log leaked a token:\n%s", text)
 	}
 }
 
@@ -578,6 +586,252 @@ func TestWarmAgyModelListStartFailureIsStructured(t *testing.T) {
 	}
 }
 
+func TestTailBufferKeepsTheEnd(t *testing.T) {
+	b := &tailBuffer{limit: 8}
+	if _, err := b.Write([]byte("0123456789")); err != nil {
+		t.Fatal(err)
+	}
+	if got := b.String(); got != "23456789" {
+		t.Errorf("tail = %q, want 23456789", got)
+	}
+	if !b.truncated {
+		t.Fatal("tail buffer did not record truncation")
+	}
+	if _, err := b.Write([]byte("abc")); err != nil {
+		t.Fatal(err)
+	}
+	if got := b.String(); got != "56789abc" {
+		t.Errorf("tail after second write = %q, want 56789abc", got)
+	}
+}
+
+func TestTailBufferTracksMidLine(t *testing.T) {
+	mid := &tailBuffer{limit: 8}
+	_, _ = mid.Write([]byte("0123456789"))
+	if !mid.truncated || !mid.midLine {
+		t.Fatalf("partial-line truncation: truncated=%v midLine=%v", mid.truncated, mid.midLine)
+	}
+	boundary := &tailBuffer{limit: 4}
+	_, _ = boundary.Write([]byte("abcd\nEFGH"))
+	if !boundary.truncated || boundary.midLine {
+		t.Fatalf("newline-boundary truncation: truncated=%v midLine=%v", boundary.truncated, boundary.midLine)
+	}
+}
+
+func TestSanitizedTruncatedStream(t *testing.T) {
+	if got := sanitizedTruncatedStream("partial\ncomplete", true, true); got != "complete" {
+		t.Errorf("truncated head = %q, want complete", got)
+	}
+	if got := sanitizedTruncatedStream("partial\ncomplete", false, true); got != "partial complete" {
+		t.Errorf("untruncated = %q", got)
+	}
+	if got := sanitizedTruncatedStream("partial\ncomplete", true, false); got != "partial complete" {
+		t.Errorf("newline-boundary truncation = %q", got)
+	}
+	if got := sanitizedTruncatedStream("no newline", true, true); got != "" {
+		t.Errorf("one incomplete line = %q, want empty", got)
+	}
+	if got := sanitizedTruncatedStream(
+		"Authorization: Bearer\nabc123SECRETvalue", true, true); got != "" {
+		t.Errorf("truncated stream with credential context = %q, want empty", got)
+	}
+}
+
+func TestProcessOutputStaysWithinBudget(t *testing.T) {
+	res := procResult{
+		Stderr:     strings.Repeat("s", 1000),
+		StdoutTail: strings.Repeat("t", 1000),
+	}
+	got := processOutput(res)
+	if n := len([]rune(got)); n > maxProcessOutputRunes {
+		t.Errorf("processOutput length = %d, want <=%d", n, maxProcessOutputRunes)
+	}
+	if !strings.Contains(got, "stderr:") || !strings.Contains(got, "stdout:") {
+		t.Errorf("processOutput = %q, want both stream labels", got)
+	}
+	single := processOutput(procResult{StdoutTail: strings.Repeat("t", 1000)})
+	if n := len([]rune(single)); n > maxProcessOutputRunes {
+		t.Errorf("single-stream processOutput length = %d, want <=%d", n, maxProcessOutputRunes)
+	}
+}
+
+func TestWarmCodexFailureKeepsLongStderrTail(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake CLI tests use POSIX shell scripts; run them on Linux/macOS")
+	}
+	fakeHome(t)
+	dir := t.TempDir()
+	script := writeExecutable(t, dir, "codex", `#!/bin/sh
+head -c 20000 /dev/zero | tr '\0' 'x' >&2
+echo >&2
+echo "FINAL_STDERR_SENTINEL" >&2
+exit 5
+`)
+	cfg := config.Default()
+	cfg.Codex.Path = script
+	cfg.Codex.Model = "gpt-test-mini"
+	err := New(cfg, nil).Warm(context.Background(), TargetChatGPT)
+	if err == nil || !strings.Contains(err.Error(), "FINAL_STDERR_SENTINEL") {
+		t.Fatalf("error = %v, want final stderr sentinel", err)
+	}
+}
+
+func TestWarmCodexFailureIncludesBothStreamTails(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake CLI tests use POSIX shell scripts; run them on Linux/macOS")
+	}
+	fakeHome(t)
+	dir := t.TempDir()
+	script := writeExecutable(t, dir, "codex", `#!/bin/sh
+head -c 400 /dev/zero | tr '\0' 'a'
+echo "STDOUT_SENTINEL"
+head -c 400 /dev/zero | tr '\0' 'b' >&2
+echo "STDERR_SENTINEL" >&2
+exit 6
+`)
+	cfg := config.Default()
+	cfg.Codex.Path = script
+	cfg.Codex.Model = "gpt-test-mini"
+	err := New(cfg, nil).Warm(context.Background(), TargetChatGPT)
+	if err == nil || !strings.Contains(err.Error(), "STDOUT_SENTINEL") ||
+		!strings.Contains(err.Error(), "STDERR_SENTINEL") {
+		t.Fatalf("error = %v, want both final stream sentinels", err)
+	}
+	if got := len([]rune(err.Error())); got > 503 {
+		t.Errorf("error length = %d, want bounded detail (<=503): %q", got, err)
+	}
+}
+
+func TestWarmCodexFailureRedactsANSISplitToken(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake CLI tests use POSIX shell scripts; run them on Linux/macOS")
+	}
+	fakeHome(t)
+	dir := t.TempDir()
+	script := writeExecutable(t, dir, "codex", `#!/bin/sh
+printf 'sk-\033[31m1234567890abcdef\033[0m\n' >&2
+exit 9
+`)
+	cfg := config.Default()
+	cfg.Codex.Path = script
+	cfg.Codex.Model = "gpt-test-mini"
+	err := New(cfg, nil).Warm(context.Background(), TargetChatGPT)
+	if err == nil {
+		t.Fatal("Warm succeeded, want failure")
+	}
+	if strings.Contains(err.Error(), "1234567890abcdef") {
+		t.Fatalf("error leaked an ANSI-split token: %q", err)
+	}
+}
+
+func TestWarmCodexFailureRedactsWhitespaceSplitToken(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake CLI tests use POSIX shell scripts; run them on Linux/macOS")
+	}
+	fakeHome(t)
+	dir := t.TempDir()
+	script := writeExecutable(t, dir, "codex", `#!/bin/sh
+printf 'sk-\n1234567890abcdef\n' >&2
+exit 3
+`)
+	cfg := config.Default()
+	cfg.Codex.Path = script
+	cfg.Codex.Model = "gpt-test-mini"
+	err := New(cfg, nil).Warm(context.Background(), TargetChatGPT)
+	if err == nil {
+		t.Fatal("Warm succeeded, want failure")
+	}
+	if strings.Contains(err.Error(), "1234567890abcdef") {
+		t.Fatalf("error leaked a whitespace-split token: %q", err)
+	}
+}
+
+func TestWarmCodexFailureRedactsNamespacedKeyOutput(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake CLI tests use POSIX shell scripts; run them on Linux/macOS")
+	}
+	fakeHome(t)
+	dir := t.TempDir()
+	script := writeExecutable(t, dir, "codex", `#!/bin/sh
+printf 'OPENAI_API_KEY=\n1234567890abcdef\n' >&2
+exit 4
+`)
+	cfg := config.Default()
+	cfg.Codex.Path = script
+	cfg.Codex.Model = "gpt-test-mini"
+	err := New(cfg, nil).Warm(context.Background(), TargetChatGPT)
+	if err == nil {
+		t.Fatal("Warm succeeded, want failure")
+	}
+	if strings.Contains(err.Error(), "1234567890abcdef") {
+		t.Fatalf("error leaked a namespaced-key value: %q", err)
+	}
+}
+
+func TestWarmCodexFailureRedactsNamespacedAuthorization(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake CLI tests use POSIX shell scripts; run them on Linux/macOS")
+	}
+	fakeHome(t)
+	dir := t.TempDir()
+	script := writeExecutable(t, dir, "codex", `#!/bin/sh
+printf 'HTTP_AUTHORIZATION: Basic YWJj\nZGVmZ2hpamtsbW5vcA==\n' >&2
+exit 4
+`)
+	cfg := config.Default()
+	cfg.Codex.Path = script
+	cfg.Codex.Model = "gpt-test-mini"
+	err := New(cfg, nil).Warm(context.Background(), TargetChatGPT)
+	if err == nil {
+		t.Fatal("Warm succeeded, want failure")
+	}
+	if strings.Contains(err.Error(), "YWJj") || strings.Contains(err.Error(), "ZGVmZ2hpamtsbW5vcA==") {
+		t.Fatalf("error leaked namespaced authorization: %q", err)
+	}
+}
+
+func TestWarmCodexFailureRedactsTokenAfterEscapeBoundary(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake CLI tests use POSIX shell scripts; run them on Linux/macOS")
+	}
+	fakeHome(t)
+	dir := t.TempDir()
+	script := writeExecutable(t, dir, "codex", `#!/bin/sh
+printf 'foo\033[31msk-1234567890abcdef\n' >&2
+exit 4
+`)
+	cfg := config.Default()
+	cfg.Codex.Path = script
+	cfg.Codex.Model = "gpt-test-mini"
+	err := New(cfg, nil).Warm(context.Background(), TargetChatGPT)
+	if err == nil {
+		t.Fatal("Warm succeeded, want failure")
+	}
+	if strings.Contains(err.Error(), "1234567890abcdef") {
+		t.Fatalf("error leaked an escape-boundary token: %q", err)
+	}
+}
+
+func TestWarmCodexFailureIncludesStdout(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake CLI tests use POSIX shell scripts; run them on Linux/macOS")
+	}
+	fakeHome(t)
+	dir := t.TempDir()
+	script := writeExecutable(t, dir, "codex", `#!/bin/sh
+echo '{"type":"error","message":"quota exhausted"}'
+exit 1
+`)
+	cfg := config.Default()
+	cfg.Codex.Path = script
+	cfg.Codex.Model = "gpt-test-mini"
+	err := New(cfg, nil).Warm(context.Background(), TargetChatGPT)
+	if err == nil || !strings.Contains(err.Error(), "stdout:") ||
+		!strings.Contains(err.Error(), "quota exhausted") {
+		t.Fatalf("error = %v, want sanitized stdout detail", err)
+	}
+}
+
 func TestWarmAgyModelListFailure(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("fake CLI tests use POSIX shell scripts; run them on Linux/macOS")
@@ -597,8 +851,8 @@ exit 0
 	if err == nil || !strings.Contains(err.Error(), "agy models failed (exit 3)") {
 		t.Fatalf("error = %v, want agy models failure", err)
 	}
-	if strings.Contains(err.Error(), "not logged in") {
-		t.Errorf("error leaked arbitrary subprocess output: %q", err)
+	if !strings.Contains(err.Error(), "stderr: models: not logged in") {
+		t.Errorf("error missing sanitized agy models output: %q", err)
 	}
 }
 
@@ -644,8 +898,11 @@ exit 9
 	if err == nil || !strings.Contains(err.Error(), "failed (exit 9)") {
 		t.Fatalf("error = %v, want exit 9", err)
 	}
-	if strings.Contains(err.Error(), "sk-1234567890abcdef") || strings.Contains(err.Error(), "api_key") {
-		t.Errorf("error leaked arbitrary subprocess output: %q", err)
+	if strings.Contains(err.Error(), "sk-1234567890abcdef") {
+		t.Errorf("error leaked a token: %q", err)
+	}
+	if !strings.Contains(err.Error(), "<redacted>") {
+		t.Errorf("error missing redaction marker: %q", err)
 	}
 }
 

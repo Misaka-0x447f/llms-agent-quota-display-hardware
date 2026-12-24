@@ -64,13 +64,112 @@ func TestSanitize(t *testing.T) {
 	if strings.Contains(got, "abc123SECRETvalue") {
 		t.Errorf("Sanitize leaked a secret: %q", got)
 	}
-	if got != "line one Authorization: Bearer <redacted> line three" {
+	if got != "line one <redacted>" {
 		t.Errorf("Sanitize = %q", got)
 	}
 
 	long := Sanitize("你好世界这是很长的内容", 4)
 	if long != "你好世界..." {
 		t.Errorf("Sanitize truncation = %q", long)
+	}
+}
+
+func TestSanitizeStripsANSIAndControls(t *testing.T) {
+	got := Sanitize("before \x1b[31mred\x1b[0m\x00 after", 0)
+	if got != "before red after" {
+		t.Errorf("Sanitize ANSI/control = %q", got)
+	}
+	osc := Sanitize("a\x1b]0;title\x07b", 0)
+	if osc != "a b" {
+		t.Errorf("Sanitize OSC = %q", osc)
+	}
+}
+
+func TestSanitizeRedactsTokensSplitByWhitespace(t *testing.T) {
+	inputs := []string{
+		"prefix sk-\n1234567890abcdef suffix",
+		"prefix sk-\t1234567890abcdef suffix",
+		"prefix sk-\r\n1234567890abcdef suffix",
+		"prefix sk- 1234567890abcdef suffix",
+		"Bearer abc\n1234567890abcdef suffix",
+		"api_key\n=\n1234567890abcdef",
+		"api key: 1234567890abcdef",
+	}
+	for _, input := range inputs {
+		got := Sanitize(input, 0)
+		if strings.Contains(got, "1234567890abcdef") || strings.Contains(got, "1234567890abcde") {
+			t.Errorf("Sanitize(%q) leaked whitespace-split credential: %q", input, got)
+		}
+	}
+}
+
+func TestSanitizeRedactsTokenAfterWordWithEscape(t *testing.T) {
+	inputs := []string{
+		"foo\x1b[31msk-1234567890abcdef",
+		"foo\x00sk-1234567890abcdef",
+		"foo\x1b[31mBearer abc123SECRETvalue",
+	}
+	for _, input := range inputs {
+		got := Sanitize(input, 0)
+		if strings.Contains(got, "1234567890abcdef") || strings.Contains(got, "abc123SECRETvalue") {
+			t.Errorf("Sanitize(%q) leaked token after escape boundary: %q", input, got)
+		}
+	}
+}
+
+func TestSanitizeRedactsNamespacedKeys(t *testing.T) {
+	inputs := []string{
+		"OPENAI_API_KEY=\n1234567890abcdef",
+		"GITHUB_TOKEN: 1234567890abcdef",
+		"CLIENT_SECRET = 1234567890abcdef",
+		"HTTP_AUTHORIZATION: Basic YWJj\nZGVmZ2hpamtsbW5vcA==",
+		`"Authorization": "Basic YWJj\nZGVmZ2hpamtsbW5vcA=="`,
+	}
+	for _, input := range inputs {
+		got := Sanitize(input, 0)
+		if strings.Contains(got, "1234567890abcdef") ||
+			strings.Contains(got, "YWJj") || strings.Contains(got, "ZGVmZ2hpamtsbW5vcA==") {
+			t.Errorf("Sanitize(%q) leaked namespaced-key value: %q", input, got)
+		}
+	}
+}
+
+func TestSanitizeFindsLaterTokenAfterWordCandidate(t *testing.T) {
+	got := Sanitize("task-12345678 prefix sk-\n1234567890abcdef", 0)
+	if strings.Contains(got, "1234567890abcdef") {
+		t.Errorf("Sanitize swallowed later token after a word candidate: %q", got)
+	}
+}
+
+func TestSanitizeKeepsOrdinaryAuthorizationText(t *testing.T) {
+	if got := Sanitize("authorization required", 0); got != "authorization required" {
+		t.Errorf("Sanitize changed ordinary text: %q", got)
+	}
+}
+
+func TestSanitizeConservativelyRedactsLabelLikeText(t *testing.T) {
+	for _, input := range []string{
+		"authorization: required",
+		"token: expired",
+		"password: incorrect",
+	} {
+		if got := Sanitize(input, 0); !strings.Contains(got, "<redacted>") {
+			t.Errorf("Sanitize(%q) = %q, want conservative redaction", input, got)
+		}
+	}
+}
+
+func TestSanitizeRedactsTokensSplitByANSIOrControls(t *testing.T) {
+	inputs := []string{
+		"Bearer \x1b[31mabc123SECRETvalue\x1b[0m",
+		"prefix sk-\x1b[31m1234567890abcdef\x1b[0m suffix",
+		"sk-\x001234567890abcdef",
+	}
+	for _, input := range inputs {
+		got := Sanitize(input, 0)
+		if strings.Contains(got, "abc123SECRETvalue") || strings.Contains(got, "1234567890abcdef") {
+			t.Errorf("Sanitize(%q) leaked split credential: %q", input, got)
+		}
 	}
 }
 

@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"quota-cli-server/internal/config"
 	"quota-cli-server/internal/logging"
@@ -19,17 +20,19 @@ import (
 )
 
 const (
-	agyModelsCacheTTL  = 5 * time.Minute
-	errorDetailLimit   = 300
-	errorResponseLimit = 500
+	agyModelsCacheTTL     = 5 * time.Minute
+	errorDetailLimit      = 300
+	errorResponseLimit    = 500
+	maxProcessOutputRunes = 300
 )
 
 var modelIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:/@+-]*$`)
 
 // Failure is a structured warm-up failure. Fields are private so a custom
 // Warmer cannot mark arbitrary text as public; the engine builds both the
-// fixed-category public message and the private log detail. Error() returns the
-// detail for logs, while PublicMessage() is the only text HTTP may expose.
+// fixed-category public error message and a private diagnostic detail. Error()
+// returns the diagnostic (used for logs and, after sanitization and bounding,
+// the HTTP detail field); PublicMessage() is the short HTTP error category.
 type Failure struct {
 	public string
 	detail string
@@ -46,8 +49,90 @@ func (f *Failure) Error() string {
 	return f.public
 }
 
-// PublicMessage is the only text the HTTP layer may expose for this error.
+// PublicMessage is the short HTTP "error" category. The fuller diagnostic is
+// available through Error() and is sanitized/bounded before being exposed as
+// the HTTP "detail" field.
 func (f *Failure) PublicMessage() string { return f.public }
+
+func tailRunes(s string, maxRunes int) string {
+	if maxRunes <= 0 {
+		return ""
+	}
+	runes := []rune(s)
+	if len(runes) > maxRunes {
+		runes = runes[len(runes)-maxRunes:]
+	}
+	return string(runes)
+}
+
+// sanitizedTruncatedStream sanitizes a captured stream and handles the case
+// where the 16 KiB tail started in the middle of a physical line. If the
+// retained text contains any credential trigger, the surviving token body
+// could be orphaned from its prefix, so omit the whole stream. Otherwise drop
+// the incomplete first line and keep the rest.
+func sanitizedTruncatedStream(text string, truncated, midLine bool) string {
+	if !truncated || !midLine {
+		return logging.Sanitize(text, 0)
+	}
+	if strings.Contains(logging.Sanitize(text, 0), "<redacted>") {
+		return ""
+	}
+	if index := strings.IndexByte(text, '\n'); index >= 0 {
+		return logging.Sanitize(text[index+1:], 0)
+	}
+	return ""
+}
+
+// processOutput formats bounded tails of the captured streams for a failure
+// detail. stdout and stderr may both contain the actual error, so both are
+// included with labels, sharing one total budget (not one budget each).
+func processOutput(res procResult) string {
+	const (
+		stderrPrefix = "stderr: "
+		stdoutPrefix = "stdout: "
+		separator    = "; "
+	)
+	stderr := strings.TrimSpace(sanitizedTruncatedStream(
+		res.Stderr, res.StderrTruncated, res.StderrMidLine))
+	stdout := strings.TrimSpace(sanitizedTruncatedStream(
+		res.StdoutTail, res.StdoutTailTruncated, res.StdoutTailMidLine))
+	switch {
+	case stderr != "" && stdout != "":
+		per := (maxProcessOutputRunes -
+			utf8.RuneCountInString(stderrPrefix) - utf8.RuneCountInString(stdoutPrefix) -
+			utf8.RuneCountInString(separator)) / 2
+		if per < 1 {
+			per = 1
+		}
+		return stderrPrefix + tailRunes(stderr, per) + separator +
+			stdoutPrefix + tailRunes(stdout, per)
+	case stderr != "":
+		budget := maxProcessOutputRunes - utf8.RuneCountInString(stderrPrefix)
+		return stderrPrefix + tailRunes(stderr, budget)
+	case stdout != "":
+		budget := maxProcessOutputRunes - utf8.RuneCountInString(stdoutPrefix)
+		return stdoutPrefix + tailRunes(stdout, budget)
+	default:
+		return ""
+	}
+}
+
+// appendFailureOutput keeps the short public category intact and appends the
+// detailed subprocess context to the private detail used for logs/API detail.
+func appendFailureOutput(f *Failure, res procResult) *Failure {
+	if f == nil {
+		return nil
+	}
+	output := processOutput(res)
+	if output == "" {
+		return f
+	}
+	detail := f.detail
+	if detail == "" {
+		detail = f.public
+	}
+	return newFailure(f.public, detail+"; "+output)
+}
 
 // Engine runs the built-in warm-up commands. It never reads CLI credential
 // files; it only reads the Codex model catalog and the output of `agy models`.
@@ -93,7 +178,7 @@ func (e *Engine) Warm(ctx context.Context, target string) error {
 	res := runProcess(runCtx, p)
 	duration := e.now().Sub(start)
 
-	var failure error
+	var failure *Failure
 	switch {
 	case res.TimedOut:
 		message := fmt.Sprintf("%s warmup timed out after %s", p.what, timeout)
@@ -112,10 +197,11 @@ func (e *Engine) Warm(ctx context.Context, target string) error {
 			fmt.Sprintf("%s warmup failed: %v", p.what, res.WaitErr))
 	}
 	if failure != nil {
-		failure = e.cleanError(failure)
+		failure = appendFailureOutput(failure, res)
+		cleaned := e.cleanError(failure)
 		e.logger.Errorf("warmup target=%s result=failed exit_code=%d model=%s duration=%s error=%q",
-			target, res.ExitCode, logModel(p.model), formatDuration(duration), logging.Sanitize(failure.Error(), errorDetailLimit))
-		return failure
+			target, res.ExitCode, logModel(p.model), formatDuration(duration), logging.Sanitize(cleaned.Error(), errorDetailLimit))
+		return cleaned
 	}
 
 	e.logger.Infof("warmup target=%s result=ok exit_code=0 model=%s duration=%s",
@@ -243,22 +329,26 @@ func (e *Engine) agyModels(ctx context.Context, agyPath, workdir string, env []s
 	switch {
 	case res.TimedOut:
 		message := fmt.Sprintf("agy models timed out after %s", e.cfg.Timeout())
-		return nil, newFailure(message, message)
+		return nil, appendFailureOutput(newFailure(message, message), res)
 	case res.Canceled:
-		return nil, newFailure("agy models was canceled", "agy models was canceled")
+		return nil, appendFailureOutput(newFailure("agy models was canceled", "agy models was canceled"), res)
 	case res.StartErr != nil:
-		return nil, newFailure("could not start agy models",
-			fmt.Sprintf("could not start agy models: %v", res.StartErr))
+		return nil, appendFailureOutput(newFailure("could not start agy models",
+			fmt.Sprintf("could not start agy models: %v", res.StartErr)), res)
 	case res.ExitCode != 0:
 		message := fmt.Sprintf("agy models failed (exit %d)", res.ExitCode)
-		return nil, newFailure(message, message)
+		return nil, appendFailureOutput(newFailure(message, message), res)
 	case res.WaitErr != nil:
-		return nil, newFailure("agy models failed",
-			fmt.Sprintf("agy models failed: %v", res.WaitErr))
+		return nil, appendFailureOutput(newFailure("agy models failed",
+			fmt.Sprintf("agy models failed: %v", res.WaitErr)), res)
 	}
 	models := selection.ParseAgyModels(res.Stdout)
 	if len(models) == 0 {
-		return nil, errors.New("agy models returned no tab-separated model rows (agy 1.1.12 or newer is required, or set a model in config)")
+		message := "agy models returned no tab-separated model rows (agy 1.1.12 or newer is required, or set a model in config)"
+		if output := processOutput(res); output != "" {
+			message += "; " + output
+		}
+		return nil, errors.New(message)
 	}
 	e.agyCache.set(agyPath, models)
 	return models, nil

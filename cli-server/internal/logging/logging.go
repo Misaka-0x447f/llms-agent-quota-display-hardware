@@ -13,6 +13,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 // renameFile is a package-level seam so tests can inject a rename failure
@@ -238,7 +240,18 @@ func (l *Logger) Close() error {
 // Sanitize scrubs credentials, collapses all whitespace (so a log message can
 // never inject extra lines), and optionally truncates to maxRunes runes.
 func Sanitize(s string, maxRunes int) string {
-	s = strings.Join(strings.Fields(Redact(s)), " ")
+	s = stripEscapesAndControls(s)
+	// A credential may be split by whitespace (including line wraps). Detecting
+	// on a whitespace-removed copy catches shapes that the normal patterns
+	// cannot see. When found, keep the readable prefix and replace everything
+	// from the trigger onward; guessing the exact token end would risk leaving
+	// part of the credential behind.
+	if index := firstSensitiveCredentialIndex(s); index >= 0 {
+		runes := []rune(s)
+		s = string(runes[:index]) + "<redacted>"
+	}
+	s = Redact(s)
+	s = strings.Join(strings.Fields(s), " ")
 	if maxRunes > 0 {
 		runes := []rune(s)
 		if len(runes) > maxRunes {
@@ -248,7 +261,75 @@ func Sanitize(s string, maxRunes int) string {
 	return s
 }
 
+func stripEscapesAndControls(s string) string {
+	// Replace escapes/controls with spaces, not empty strings: they are still
+	// boundaries when checking whether a token starts inside an ordinary word
+	// (e.g. foo<ESC>sk-...). The compact detector ignores these spaces.
+	s = reOSC.ReplaceAllString(s, " ")
+	s = reANSI.ReplaceAllString(s, " ")
+	return strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return ' '
+		}
+		return r
+	}, s)
+}
+
+func isWordRune(r rune) bool {
+	return unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_'
+}
+
+// firstSensitiveCredentialIndex runs token-shaped patterns over a
+// whitespace-removed copy and maps a valid match back to the original text.
+// The boundary check rejects patterns embedded inside an ordinary word
+// (e.g. "task-" must not look like an sk- token).
+func firstSensitiveCredentialIndex(s string) int {
+	runes := []rune(s)
+	compact := make([]rune, 0, len(runes))
+	mapping := make([]int, 0, len(runes))
+	for i, r := range runes {
+		if unicode.IsSpace(r) {
+			continue
+		}
+		compact = append(compact, r)
+		mapping = append(mapping, i)
+	}
+	if len(compact) == 0 {
+		return -1
+	}
+	compactText := string(compact)
+	earliest := -1
+	for _, trigger := range sensitiveCredentialTriggers {
+		// Search from every rejected start, not just after the previous match
+		// end: a greedy match inside an ordinary word (task-...) could otherwise
+		// swallow a later, real credential candidate.
+		for offset := 0; offset < len(compactText); {
+			loc := trigger.pattern.FindStringIndex(compactText[offset:])
+			if loc == nil {
+				break
+			}
+			start := offset + loc[0]
+			runeStart := utf8.RuneCountInString(compactText[:start])
+			if runeStart < len(mapping) {
+				original := mapping[runeStart]
+				valid := !trigger.requireBoundary || original == 0 ||
+					!isWordRune(runes[original-1])
+				if valid {
+					if earliest == -1 || original < earliest {
+						earliest = original
+					}
+					break
+				}
+			}
+			offset = start + 1
+		}
+	}
+	return earliest
+}
+
 var (
+	reANSI       = regexp.MustCompile("\x1b\\[[0-?]*[ -/]*[@-~]")
+	reOSC        = regexp.MustCompile("\x1b\\][^\x07\x1b]*(?:\x07|\x1b\\\\)")
 	reAuthHeader = regexp.MustCompile(`(?i)(["']?authorization["']?\s*[:=]\s*["']?)(?:(bearer|basic|token)\s+)?[^\s"',;}]+`)
 	reBearer     = regexp.MustCompile(`(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{6,}`)
 	reSK         = regexp.MustCompile(`\bsk-(?:ant-|proj-)?[A-Za-z0-9_-]{8,}`)
@@ -257,6 +338,26 @@ var (
 	reGitHub     = regexp.MustCompile(`\b(?:gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{20,})\b`)
 	reKeyValue   = regexp.MustCompile(`(?i)(["']?(?:api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|token|secret|client[_-]?secret|password|passwd|session[_-]?id|cookie)["']?\s*[:=]\s*["']?)([^"'\s,;&}\]]+)`)
 )
+
+// sensitiveCredentialTriggers run on a whitespace-removed string (see
+// firstSensitiveCredentialIndex). They are broader than the display patterns:
+// once a trigger is found, Sanitize hides everything from that point onward.
+// Key names are boundary-free so namespaced names such as OPENAI_API_KEY and
+// GITHUB_TOKEN match; standalone token prefixes still require a word boundary.
+type credentialTrigger struct {
+	pattern         *regexp.Regexp
+	requireBoundary bool
+}
+
+var sensitiveCredentialTriggers = []credentialTrigger{
+	{regexp.MustCompile(`(?i)authorization["']?[:=]`), false},
+	{regexp.MustCompile(`(?i)bearer[0-9A-Za-z._~+/=-]{6,}`), true},
+	{regexp.MustCompile(`(?i)sk-(?:ant-|proj-)?[0-9A-Za-z_-]{8,}`), true},
+	{regexp.MustCompile(`(?i)eyJ[0-9A-Za-z_-]{8,}\.[0-9A-Za-z_-]{8,}\.[0-9A-Za-z_-]{8,}`), true},
+	{regexp.MustCompile(`(?i)AIza[0-9A-Za-z_-]{30,}`), true},
+	{regexp.MustCompile(`(?i)(?:gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{20,})`), true},
+	{regexp.MustCompile(`(?i)(?:api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|token|secret|client[_-]?secret|password|passwd|session[_-]?id|cookie)["']?[:=]`), false},
+}
 
 // Redact replaces common credential shapes with <redacted>. It is a best
 // effort guard, not a guarantee: the server avoids reading credential files

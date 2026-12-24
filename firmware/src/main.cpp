@@ -7,6 +7,7 @@
 #include <WiFiClientSecure.h>
 #include <cJSON.h>
 #include <esp_sntp.h>
+#include <string.h>
 #include <time.h>
 
 #include "ui_glyphs.h"
@@ -23,10 +24,17 @@
 #include "balance_format.h"
 #include "balance_render.h"
 #include "auto_start.h"
+#include "auto_start_targets.h"
 #include "cli_server.h"
 #include "key_list.h"
 #include "serial_json.h"
+#include "ui_text.h"
+#include "host_test.h"
 
+using quota::AutoStartTarget;
+using quota::autoStartTargetForRow;
+using quota::collectAutoStartTargets;
+using quota::kAutoStartTargetCount;
 
 namespace pins {
 constexpr uint8_t kI2cClock = 9;
@@ -257,15 +265,8 @@ SourceStatus antigravitySource;
 BalanceGroup deepseekBalances;
 BalanceGroup openrouterBalances;
 
-// 自动开始 7d 窗口（用户 2026-12-20）。只包含服务器支持的三个目标；
-// Claude 本轮不支持，设备直接跳过。失败状态挂在目标上，但只有触发的那一行显示。
-enum class AutoStartTarget : uint8_t {
-  kChatgpt,
-  kAntigravityGemini,
-  kAntigravity3p,
-  kCount,
-};
-constexpr size_t kAutoStartTargetCount = static_cast<size_t>(AutoStartTarget::kCount);
+// 自动开始 7d 窗口（用户 2026-12-20）。目标映射在 auto_start_targets.h；
+// 失败状态挂在目标上，但只有触发的那一行显示。
 constexpr uint32_t kAutoStartCooldownMs = 5 * 60 * 1000UL;
 // 冷却已到但来源抓取失败时，用短探测尽快拿到一次成功用量；30s 仅为避免紧循环。
 constexpr uint32_t kAutoStartRetryProbeMs = 30 * 1000UL;
@@ -287,6 +288,30 @@ uint32_t autoStartCancelSeq[kAutoStartTargetCount] = {};
 // 串口成功改写配置/凭据后递增；正在进行的 refreshSources 据此停下，避免
 // 继续用旧 due、旧凭据和旧 WiFi 状态收尾，也避免覆盖 configure/erase 的 UI 状态。
 uint32_t configGeneration = 0;
+
+// 星号键手动测试刷新主机：测试页是独立于正常行/视图 2 的临时屏幕。测试只写这里的
+// 结果，不动 autoStartRuntime；退出后用 # 重新抓取即可回到正常数据。
+enum class HostTestMode : uint8_t {
+  kIdle,
+  kRunning,
+  kResults,
+};
+volatile HostTestMode hostTestMode = HostTestMode::kIdle;
+struct HostTestResult {
+  bool done = false;
+  bool success = false;
+  String detail;
+};
+HostTestResult hostTestResults[kAutoStartTargetCount];
+AutoStartTarget hostTestTargets[kAutoStartTargetCount];
+size_t hostTestTargetCount = 0;
+size_t hostTestCurrent = 0;
+host_test::PageSet hostTestPageSet{};
+size_t hostTestPage = 0;
+String hostTestMessage;
+static_assert(host_test::kMaxTargets == kAutoStartTargetCount,
+              "host test pages must cover every auto-start target");
+static_assert(kAutoStartTargetCount == 3, "test page has three target lines");
 
 const char* autoStartTargetName(AutoStartTarget target) {
   switch (target) {
@@ -317,25 +342,6 @@ const RateWindow* autoStartTargetWindow(AutoStartTarget target) {
     case AutoStartTarget::kCount: break;
   }
   return nullptr;
-}
-
-// 只有 7d 窗口和服务器支持的三个目标参与自动开始；Claude/5h 明确跳过。
-bool autoStartTargetForRow(const quota::RowConfig& row, AutoStartTarget& target) {
-  if (row.source == quota::RowSource::kChatgpt && row.window == quota::WindowKind::kSevenDay) {
-    target = AutoStartTarget::kChatgpt;
-    return true;
-  }
-  if (row.source == quota::RowSource::kAntigravity) {
-    if (row.window == quota::WindowKind::kSevenDay) {
-      target = AutoStartTarget::kAntigravityGemini;
-      return true;
-    }
-    if (row.window == quota::WindowKind::kThreePartySevenDay) {
-      target = AutoStartTarget::kAntigravity3p;
-      return true;
-    }
-  }
-  return false;
 }
 
 AutoStartRuntime* autoStartRuntimeForRow(size_t index, AutoStartTarget* targetOut = nullptr) {
@@ -598,7 +604,17 @@ bool resolveHost(const char* host) {
 // 向 Windows CLI 服务器发一次初始化请求。手写 HTTP 是因为 HTTPClient 的
 // setTimeout 是 uint16_t（最多约 65 秒），而完整 CLI 初始化可能更久；
 // 这里用 WiFiClient 轮询响应，最多等 kCliServerTimeoutMs。
-bool postCliServer(AutoStartTarget target, String& detail) {
+// manualTest=true 时额外在开始/发送前/等待中检查 configGeneration，让手动测试在
+// 任意串口配置变更（即使与当前来源无关）时立即放弃，不继续发送旧请求。
+bool postCliServer(AutoStartTarget target, String& detail, bool manualTest = false,
+                   uint32_t expectedGeneration = 0) {
+  if (manualTest) {
+    processSerial();
+    if (configGeneration != expectedGeneration) {
+      detail = "配置已变更，测试中止";
+      return false;
+    }
+  }
   cli_server::Endpoint endpoint;
   if (!cli_server::parseUrl(settings.cliServer.c_str(), settings.cliServer.length(),
                             endpoint)) {
@@ -617,6 +633,14 @@ bool postCliServer(AutoStartTarget target, String& detail) {
     return false;
   }
   client.setTimeout(5);
+  if (manualTest) {
+    processSerial();
+    if (configGeneration != expectedGeneration) {
+      client.stop();
+      detail = "配置已变更，测试中止";
+      return false;
+    }
+  }
   const String body =
       String("{\"target\":\"") + autoStartTargetName(target) + "\",\"window\":\"7d\"}";
   String hostHeader = endpoint.host;
@@ -643,6 +667,11 @@ bool postCliServer(AutoStartTarget target, String& detail) {
     // 自动开始最长会等 210 秒；这期间串口命令（尤其 login/update）不能跟着卡死。
     // 串口里的配置变更会重置目标状态或直接断开 WiFi，这里立即放弃过期等待。
     processSerial();
+    if (manualTest && configGeneration != expectedGeneration) {
+      client.stop();
+      detail = "配置已变更，测试中止";
+      return false;
+    }
     if (autoStartResetSeq[targetIndex] != resetSeq ||
         autoStartCancelSeq[targetIndex] != cancelSeq) {
       client.stop();
@@ -699,8 +728,12 @@ bool postCliServer(AutoStartTarget target, String& detail) {
   const char* bodyText = response.c_str() + bodyStart;
   bool ok = false;
   char error[160] = {};
+  // postCliServer 只在 loop task 调用且不会重入；静态缓冲避免 2 KiB 细节文本
+  // 和 loop/startHostTest 帧同时占栈。parseWarmupResponse 会清空首字节。
+  static char serverDetail[2048];
   if (!cli_server::parseWarmupResponse(bodyText, static_cast<size_t>(frame.contentLength),
-                                       ok, error, sizeof(error))) {
+                                       ok, error, sizeof(error), serverDetail,
+                                       sizeof(serverDetail))) {
     detail = "CLI 服务器响应格式无效";
     return false;
   }
@@ -712,7 +745,11 @@ bool postCliServer(AutoStartTarget target, String& detail) {
     detail = "";
     return true;
   }
-  detail = error[0] != '\0' ? String(error) : String("CLI 服务器初始化失败");
+  if (serverDetail[0] != '\0') {
+    detail = String(serverDetail);
+  } else {
+    detail = error[0] != '\0' ? String(error) : String("CLI 服务器初始化失败");
+  }
   return false;
 }
 
@@ -2203,31 +2240,13 @@ void refreshSources(const DueSources& due) {
   }
 }
 
-uint16_t nextCodepoint(const char*& cursor) {
-  const uint8_t first = static_cast<uint8_t>(*cursor++);
-  if (first < 0x80) return first;
-  if ((first & 0xe0) == 0xc0) {
-    const uint8_t second = static_cast<uint8_t>(*cursor++);
-    return static_cast<uint16_t>(((first & 0x1f) << 6) | (second & 0x3f));
-  }
-  const uint8_t second = static_cast<uint8_t>(*cursor++);
-  const uint8_t third = static_cast<uint8_t>(*cursor++);
-  return static_cast<uint16_t>(((first & 0x0f) << 12) |
-                               ((second & 0x3f) << 6) | (third & 0x3f));
-}
-
 int16_t uiTextWidth(const char* text) {
-  int16_t width = 0;
-  while (*text != '\0') {
-    const uint16_t codepoint = nextCodepoint(text);
-    width += codepoint < 0x80 ? 6 : ui_font::kGlyphWidth;
-  }
-  return width;
+  return ui_text::textWidth(text);
 }
 
 void drawUiText(int16_t x, int16_t top, const char* text) {
   while (*text != '\0') {
-    const uint16_t codepoint = nextCodepoint(text);
+    const uint16_t codepoint = ui_text::nextCodepoint(text);
     if (codepoint < 0x80) {
       display.drawGlyph(x, top + 11, codepoint);
       x += 6;
@@ -2237,6 +2256,10 @@ void drawUiText(int16_t x, int16_t top, const char* text) {
     if (bitmap != nullptr) {
       display.drawXBMP(x, top, ui_font::kGlyphWidth,
                        ui_font::kGlyphHeight, bitmap);
+    } else {
+      // 动态错误文本或替换字符可能不在固件字形表里：画一个可见的 '?'，不要把
+      // 缺失字符显示成空白。
+      display.drawGlyph(static_cast<uint16_t>(x + 3), static_cast<uint16_t>(top + 11), '?');
     }
     x += ui_font::kGlyphWidth;
   }
@@ -2593,17 +2616,253 @@ void drawLoadingLines(const RowView* rows, size_t count, uint32_t nowMs, uint8_t
 // 写端和读端都在 displayMutex 里，所以不需要额外同步。
 bool loadingBarNeedsFullFlush = true;
 
+const char* hostTestShortName(AutoStartTarget target) {
+  switch (target) {
+    case AutoStartTarget::kChatgpt: return "chatgpt";
+    case AutoStartTarget::kAntigravityGemini: return "gemini";
+    case AutoStartTarget::kAntigravity3p: return "3p";
+    case AutoStartTarget::kCount: break;
+  }
+  return "?";
+}
+
+const char* hostTestStatus(size_t slot) {
+  const HostTestResult& result = hostTestResults[slot];
+  if (result.done) return result.success ? "成功" : "失败";
+  if (hostTestMode == HostTestMode::kRunning && slot == hostTestCurrent) return "测试中";
+  return "--";
+}
+
+void drawHostTestPageIndicator() {
+  char indicator[12];
+  snprintf(indicator, sizeof(indicator), "%u/%u",
+           static_cast<unsigned>(hostTestPage + 1),
+           static_cast<unsigned>(hostTestPageSet.count));
+  drawUiText(static_cast<int16_t>(kDisplayWidth - uiTextWidth(indicator)), 4, indicator);
+}
+
+void drawUiTextLine(const ui_text::Line& line, int16_t top) {
+  const size_t length = static_cast<size_t>(line.end - line.begin);
+  // 128px 最多 10 个非 ASCII 字形；每个 4 字节 UTF-8 + NUL，48 B 留足余量。
+  char buffer[48];
+  const size_t copyLength = length < sizeof(buffer) - 1 ? length : sizeof(buffer) - 1;
+  memcpy(buffer, line.begin, copyLength);
+  buffer[copyLength] = '\0';
+  drawUiText(0, top, buffer);
+}
+
+void drawHostTestSummaryPage() {
+  drawUiText(0, 4, "测试结果");
+  drawHostTestPageIndicator();
+  if (hostTestTargetCount == 0) {
+    const char* cursor = hostTestMessage.c_str();
+    ui_text::Line line;
+    size_t drawn = 0;
+    while (ui_text::nextLine(cursor, kDisplayWidth, line) && drawn < 3) {
+      drawUiTextLine(line, static_cast<int16_t>(18 + static_cast<int16_t>(drawn) * 14));
+      ++drawn;
+    }
+    return;
+  }
+  for (size_t slot = 0; slot < hostTestTargetCount; ++slot) {
+    char line[32];
+    snprintf(line, sizeof(line), "%s %s", hostTestShortName(hostTestTargets[slot]),
+             hostTestStatus(slot));
+    drawUiText(0, static_cast<int16_t>(18 + static_cast<int16_t>(slot) * 14), line);
+  }
+}
+
+void drawHostTestDetailPage(const host_test::Page& page) {
+  char title[48];
+  snprintf(title, sizeof(title), "%s 失败原因",
+           hostTestShortName(hostTestTargets[page.slot]));
+  drawUiText(0, 4, title);
+  drawHostTestPageIndicator();
+  const char* cursor = hostTestResults[page.slot].detail.c_str();
+  ui_text::Line line;
+  size_t lineIndex = 0;
+  size_t drawn = 0;
+  while (ui_text::nextLine(cursor, kDisplayWidth, line)) {
+    if (lineIndex < static_cast<size_t>(page.firstLine)) {
+      ++lineIndex;
+      continue;
+    }
+    if (drawn >= host_test::kTextLinesPerPage) break;
+    drawUiTextLine(line, static_cast<int16_t>(18 + static_cast<int16_t>(drawn) * 14));
+    ++lineIndex;
+    ++drawn;
+  }
+}
+
+void drawHostTestProgressPage() {
+  char title[32];
+  snprintf(title, sizeof(title), "刷新主机测试 %u/%u",
+           static_cast<unsigned>(hostTestCurrent + 1),
+           static_cast<unsigned>(hostTestTargetCount));
+  drawUiText(0, 4, title);
+  for (size_t slot = 0; slot < hostTestTargetCount; ++slot) {
+    char line[32];
+    snprintf(line, sizeof(line), "%s %s", hostTestShortName(hostTestTargets[slot]),
+             hostTestStatus(slot));
+    drawUiText(0, static_cast<int16_t>(18 + static_cast<int16_t>(slot) * 14), line);
+  }
+}
+
+void drawHostTestScreen() {
+  display.setFont(u8g2_font_6x12_tf);
+  if (hostTestMode == HostTestMode::kRunning) {
+    drawHostTestProgressPage();
+    return;
+  }
+  if (hostTestPageSet.count == 0 || hostTestPage >= hostTestPageSet.count) return;
+  const host_test::Page& page = hostTestPageSet.pages[hostTestPage];
+  if (page.slot < 0) {
+    drawHostTestSummaryPage();
+  } else {
+    drawHostTestDetailPage(page);
+  }
+}
+
 void drawScreen() {
   if (displayMutex != nullptr) xSemaphoreTake(displayMutex, portMAX_DELAY);
-  RowView rows[quota::kMaxRows];
-  const size_t count = buildRows(rows);
   const uint8_t phase = quota::viewPhase(millis());
   display.clearBuffer();
-  for (size_t i = 0; i < count; ++i) drawRow(rows[i], phase);
+  if (hostTestMode != HostTestMode::kIdle) {
+    drawHostTestScreen();
+  } else {
+    RowView rows[quota::kMaxRows];
+    const size_t count = buildRows(rows);
+    for (size_t i = 0; i < count; ++i) drawRow(rows[i], phase);
+  }
   display.sendBuffer();
   loadingBarNeedsFullFlush = true;
   drawnPhase = phase;
   if (displayMutex != nullptr) xSemaphoreGive(displayMutex);
+}
+
+void resetHostTestState() {
+  for (auto& result : hostTestResults) {
+    result.done = false;
+    result.success = false;
+    result.detail = "";
+  }
+  hostTestTargetCount = 0;
+  hostTestCurrent = 0;
+  hostTestPageSet = {};
+  hostTestPage = 0;
+  hostTestMessage = "";
+}
+
+// 进入结果页前把按键基线对齐到当前电平：测试阻塞期间按住的 K1/K2/# 不要在结果页
+// 出现的瞬间被当成新按下（否则会立刻翻页/退出）。
+void syncKeyBaselines() {
+  const uint32_t now = millis();
+  for (auto& key : keys) {
+    const bool pressed = digitalRead(key.pin) == LOW;
+    key.rawPressed = pressed;
+    key.stablePressed = pressed;
+    key.changedAtMs = now;
+  }
+}
+
+void showHostTestMessage(const String& message) {
+  hostTestTargetCount = 0;
+  hostTestMessage = message;
+  hostTestPageSet = host_test::buildPages(nullptr, 0, kDisplayWidth);
+  hostTestPage = 0;
+  hostTestMode = HostTestMode::kResults;
+  syncKeyBaselines();
+  drawScreen();
+}
+
+void exitHostTest() {
+  if (hostTestMode == HostTestMode::kIdle) return;
+  hostTestMode = HostTestMode::kIdle;
+  resetHostTestState();
+  drawScreen();
+}
+
+// 用户 2026-12-23：星号键固定为手动测试刷新主机。测试的是当前 rows 中配置的
+// 三个受支持 7d 目标，逐个真实发送 /warmup；不读/写自动开始状态，也不看 active/冷却。
+void startHostTest() {
+  if (hostTestMode != HostTestMode::kIdle) return;
+  resetHostTestState();
+  if (settings.cliServer.isEmpty()) {
+    showHostTestMessage("未配置刷新主机");
+    return;
+  }
+  hostTestTargetCount =
+      collectAutoStartTargets(rowConfigs, rowCount, hostTestTargets, kAutoStartTargetCount);
+  if (hostTestTargetCount == 0) {
+    showHostTestMessage("没有7d目标");
+    return;
+  }
+  if (settings.wifiSsid.isEmpty()) {
+    showHostTestMessage("WiFi 未配置");
+    return;
+  }
+
+  const uint32_t generation = configGeneration;
+  const UiState savedUiState = uiState;
+  const String savedErrorDetail = lastErrorDetail;
+  hostTestMode = HostTestMode::kRunning;
+  hostTestCurrent = 0;
+  drawScreen();
+  const bool connected = connectWiFi();
+  if (configGeneration != generation) {
+    showHostTestMessage("配置已变更，测试中止");
+    return;
+  }
+  // 测试只是临时的联网/请求检查，不把 connectWiFi() 的 kConnecting/错误状态留给
+  // 正常屏幕和串口 status；连接失败的具体原因另存后显示在结果页。
+  const String wifiDetail = lastErrorDetail;
+  uiState = savedUiState;
+  lastErrorDetail = savedErrorDetail;
+  if (!connected) {
+    showHostTestMessage(wifiDetail.isEmpty() ? String("WiFi 未连接") : wifiDetail);
+    return;
+  }
+  for (size_t slot = 0; slot < hostTestTargetCount; ++slot) {
+    processSerial();
+    if (configGeneration != generation) {
+      showHostTestMessage("配置已变更，测试中止");
+      return;
+    }
+    hostTestCurrent = slot;
+    hostTestResults[slot].done = false;
+    hostTestResults[slot].success = false;
+    hostTestResults[slot].detail = "";
+    drawScreen();
+    String detail;
+    const bool success = postCliServer(hostTestTargets[slot], detail, true, generation);
+    if (configGeneration != generation) {
+      showHostTestMessage("配置已变更，测试中止");
+      return;
+    }
+    hostTestResults[slot].done = true;
+    hostTestResults[slot].success = success;
+    if (!success) {
+      // 原地规范化，避免再在 startHostTest 栈上放一份 2 KiB 的副本。
+      if (!detail.isEmpty()) {
+        host_test::normalizeDetail(detail.begin(), detail.begin(), detail.length() + 1);
+      }
+      detail.trim();
+      if (detail.isEmpty()) detail = "失败（无详细信息）";
+    }
+    hostTestResults[slot].detail = detail;
+    drawScreen();
+  }
+
+  host_test::ResultView views[kAutoStartTargetCount]{};
+  for (size_t slot = 0; slot < hostTestTargetCount; ++slot) {
+    views[slot].success = hostTestResults[slot].success;
+    views[slot].detail = hostTestResults[slot].detail.c_str();
+  }
+  hostTestPageSet = host_test::buildPages(views, hostTestTargetCount, kDisplayWidth);
+  hostTestPage = 0;
+  syncKeyBaselines();
+  hostTestMode = HostTestMode::kResults;
+  drawScreen();
 }
 
 // 后台动画：请求是阻塞的，只有在独立任务里刷新这 1px 才会在等待期间继续移动。
@@ -2613,9 +2872,19 @@ void loadingAnimationTask(void*) {
   int16_t previousX = 0;
   for (;;) {
     const uint32_t now = millis();
+    // 测试页是独立的全屏内容，loading 线不能画在上面。
+    if (hostTestMode != HostTestMode::kIdle) {
+      vTaskDelay(pdMS_TO_TICKS(kLoadingFrameMs));
+      continue;
+    }
     // 先无锁看一眼要不要画：空闲时绝大多数轮次直接跳到延时，不去抢显示锁。
     if (fetchingMask != 0 || paintedMask != 0) {
       if (displayMutex != nullptr && xSemaphoreTake(displayMutex, pdMS_TO_TICKS(40)) == pdTRUE) {
+        if (hostTestMode != HostTestMode::kIdle) {
+          xSemaphoreGive(displayMutex);
+          vTaskDelay(pdMS_TO_TICKS(kLoadingFrameMs));
+          continue;
+        }
         const uint8_t mask = fetchingMask;  // 锁内再读一次，避免判断和绘制看到不同状态
         RowView rows[quota::kMaxRows];
         const size_t count = buildRows(rows);
@@ -3205,8 +3474,29 @@ void updateKeys() {
     if (key.stablePressed != key.rawPressed && now - key.changedAtMs >= kDebounceMs) {
       key.stablePressed = key.rawPressed;
       Serial.printf("KEY %s %s\n", key.name, pressed ? "DOWN" : "UP");
-      if (key.pin == pins::kKeyHash && key.stablePressed && settings.configured()) {
-        refreshRequested = true;
+      if (!key.stablePressed) continue;
+      if (key.pin == pins::kKeyStar) {
+        if (hostTestMode == HostTestMode::kIdle) {
+          startHostTest();
+        } else if (hostTestMode == HostTestMode::kResults) {
+          exitHostTest();
+        }
+      } else if (key.pin == pins::kKeyHash) {
+        if (hostTestMode == HostTestMode::kResults) exitHostTest();
+        if (hostTestMode == HostTestMode::kIdle && settings.configured()) {
+          refreshRequested = true;
+        }
+      } else if (key.pin == pins::kKeyUp || key.pin == pins::kKeyDown) {
+        if (hostTestMode == HostTestMode::kResults && hostTestPageSet.count > 0) {
+          if (key.pin == pins::kKeyUp && hostTestPage > 0) {
+            --hostTestPage;
+            drawScreen();
+          } else if (key.pin == pins::kKeyDown &&
+                     hostTestPage + 1 < hostTestPageSet.count) {
+            ++hostTestPage;
+            drawScreen();
+          }
+        }
       }
     }
   }
@@ -3244,32 +3534,36 @@ void loop() {
   processSerial();
   updateKeys();
   const uint32_t now = millis();
-  if (settings.configured()) {
-    // 三个来源各自到期；手动刷新（按键 / fetchNow）让它们同时尝试。
-    const DueSources due = dueSources(refreshRequested, now);
-    if (anyDue(due)) {
-      refreshRequested = false;
-      // 刷新进行中不算异常，屏幕上不出现「正在刷新」，也不做多余的全屏重画。
-      const uint32_t generation = configGeneration;
-      refreshSources(due);
-      if (configGeneration == generation) {
-        syncOverallState();
-        drawScreen();
+  // 手动测试页是独立屏幕：测试期间暂停正常抓取、自动开始、视图轮换和周期重画，
+  // 退出测试后再恢复。测试页自己的进度/翻页由 updateKeys/startHostTest 显式绘制。
+  if (hostTestMode == HostTestMode::kIdle) {
+    if (settings.configured()) {
+      // 三个来源各自到期；手动刷新（按键 / fetchNow）让它们同时尝试。
+      const DueSources due = dueSources(refreshRequested, now);
+      if (anyDue(due)) {
+        refreshRequested = false;
+        // 刷新进行中不算异常，屏幕上不出现「正在刷新」，也不做多余的全屏重画。
+        const uint32_t generation = configGeneration;
+        refreshSources(due);
+        if (configGeneration == generation) {
+          syncOverallState();
+          drawScreen();
+        }
+        // 配置在等待中被串口改写时，configure/login/erase 已经设置并画出了自己的
+        // UI 状态；这里不能用基于旧 due 的结果覆盖它，下一轮会按新配置重算。
       }
-      // 配置在等待中被串口改写时，configure/login/erase 已经设置并画出了自己的
-      // UI 状态；这里不能用基于旧 due 的结果覆盖它，下一轮会按新配置重算。
     }
-  }
-  // 有异常行时视图按相位轮换；没有异常行时两个视图相同，不必重画。
-  if (anyRowAbnormal() && quota::viewPhase(millis()) != drawnPhase) {
-    drawScreen();
-  }
-  if (static_cast<int32_t>(now - nextRedrawAtMs) >= 0) {
-    drawScreen();
-    // Schedule from the end of the transfer. If the OLED does not ACK, each
-    // I2C chunk can consume the Wire timeout; scheduling from stale `now`
-    // would otherwise turn this into a tight blocking loop and starve Serial.
-    nextRedrawAtMs = millis() + kIdleRedrawMs;
+    // 有异常行时视图按相位轮换；没有异常行时两个视图相同，不必重画。
+    if (anyRowAbnormal() && quota::viewPhase(millis()) != drawnPhase) {
+      drawScreen();
+    }
+    if (static_cast<int32_t>(now - nextRedrawAtMs) >= 0) {
+      drawScreen();
+      // Schedule from the end of the transfer. If the OLED does not ACK, each
+      // I2C chunk can consume the Wire timeout; scheduling from stale `now`
+      // would otherwise turn this into a tight blocking loop and starve Serial.
+      nextRedrawAtMs = millis() + kIdleRedrawMs;
+    }
   }
   delay(5);
 }

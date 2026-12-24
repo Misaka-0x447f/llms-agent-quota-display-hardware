@@ -155,6 +155,31 @@ void warmup_response_is_parsed() {
   TEST_ASSERT_EQUAL_STRING("0123", tiny);
 }
 
+void warmup_detail_is_parsed_independently() {
+  bool ok = true;
+  char error[16] = {};
+  char detail[32] = {};
+  TEST_ASSERT_TRUE(cli_server::parseWarmupResponse(
+      R"({"ok":false,"error":"codex failed","detail":"exit 1; stderr: bad token"})", ok,
+      error, sizeof(error), detail, sizeof(detail)));
+  TEST_ASSERT_FALSE(ok);
+  TEST_ASSERT_EQUAL_STRING("codex failed", error);
+  TEST_ASSERT_EQUAL_STRING("exit 1; stderr: bad token", detail);
+  char smallDetail[8] = {};
+  TEST_ASSERT_TRUE(cli_server::parseWarmupResponse(
+      R"({"ok":false,"error":"boom","detail":"0123456789"})", ok, error, sizeof(error),
+      smallDetail, sizeof(smallDetail)));
+  TEST_ASSERT_EQUAL_STRING("0123456", smallDetail);
+  TEST_ASSERT_TRUE(cli_server::parseWarmupResponse(
+      R"({"ok":false,"error":"boom"})", ok, error, sizeof(error), detail, sizeof(detail)));
+  TEST_ASSERT_EQUAL_STRING("boom", error);
+  TEST_ASSERT_EQUAL_STRING("", detail);
+  TEST_ASSERT_TRUE(cli_server::parseWarmupResponse(
+      R"({"ok":false,"error":"boom","detail":"reason"})", ok, error, sizeof(error),
+      detail, sizeof(detail)));
+  TEST_ASSERT_EQUAL_STRING("reason", detail);
+}
+
 void malformed_warmup_responses_are_rejected() {
   bool ok = true;
   char error[16] = {};
@@ -199,6 +224,7 @@ int main() {
   RUN_TEST(invalid_urls_are_rejected);
   RUN_TEST(http_response_head_is_parsed_strictly);
   RUN_TEST(warmup_response_is_parsed);
+  RUN_TEST(warmup_detail_is_parsed_independently);
   RUN_TEST(malformed_warmup_responses_are_rejected);
   RUN_TEST(warmup_response_rejects_raw_control_bytes);
   RUN_TEST(equivalent_cli_endpoints_compare_equal);
